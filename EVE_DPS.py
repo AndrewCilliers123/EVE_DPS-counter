@@ -1756,6 +1756,7 @@ class EVEUnifiedWindow(tk.Toplevel):
         self.cv.create_text(83, 13, anchor="w", text=APP_SUBTITLE, fill=C_MUTED,  font=("Consolas",7))
         x_quit=self._cur_w-10; x_min=self._cur_w-28; x_refresh=self._cur_w-46
         x_graph=self._cur_w-64; x_show=self._cur_w-82; x_alarm=self._cur_w-100; x_sort=self._cur_w-115
+        x_rooms=self._cur_w-133
         self.ui_items["quit"]     = self.cv.create_text(x_quit,    12, anchor="e", text="✕",  fill=C_ICON, font=("Segoe UI Symbol", 10))
         self.ui_items["min"]      = self.cv.create_text(x_min,     12, anchor="e", text="—",  fill=C_ICON, font=("Segoe UI Symbol", 11))
         self.ui_items["refresh"]  = self.cv.create_text(x_refresh, 12, anchor="e", text="↻",  fill=C_ICON, font=("Segoe UI Symbol", 13))
@@ -1763,6 +1764,7 @@ class EVEUnifiedWindow(tk.Toplevel):
         self.ui_items["show_all"] = self.cv.create_text(x_show,    12, anchor="e", text="👁", fill=C_ICON, font=("Segoe UI Symbol", 13))
         self.ui_items["alarm"]    = self.cv.create_text(x_alarm,   12, anchor="e", text="🔔", fill=C_ICON, font=("Segoe UI Symbol", 9))
         self.ui_items["sort"]     = self.cv.create_text(x_sort,    12, anchor="e", text="👤", fill=C_ICON, font=("Segoe UI Symbol", 8))
+        self.ui_items["rooms"]    = self.cv.create_text(x_rooms,   12, anchor="e", text="◈",  fill=C_ICON, font=("Segoe UI Symbol", 11))
         def _btn_box(x): return (x-18, 0, x+2, 24)
         self.header_click_boxes["quit"]     = _btn_box(x_quit)
         self.header_click_boxes["min"]      = _btn_box(x_min)
@@ -1771,6 +1773,7 @@ class EVEUnifiedWindow(tk.Toplevel):
         self.header_click_boxes["show_all"] = _btn_box(x_show)
         self.header_click_boxes["alarm"]    = _btn_box(x_alarm)
         self.header_click_boxes["sort"]     = _btn_box(x_sort)
+        self.header_click_boxes["rooms"]    = _btn_box(x_rooms)
 
         header_y = HEADER_H - 15
         header_font = ("Consolas",10,"bold")
@@ -1960,6 +1963,7 @@ class EVEUnifiedWindow(tk.Toplevel):
         if header == "show_all":   self.app.show_all_hidden(); return
         if header == "graph":      self.app.open_graph(); return
         if header == "alarm":      AlarmSettingsPopup(self, self.app); return
+        if header == "rooms":      self._open_room_tracker(); return
         if header == "sort":
             SortMenuPopup(self, self.app, self.winfo_rootx()+e.x, self.winfo_rooty()+e.y+10); return
         if header == "inc_toggle":
@@ -2015,7 +2019,7 @@ class EVEUnifiedWindow(tk.Toplevel):
         if header:
             tooltips = {"show_all":"Show all","graph":"Recent battle","refresh":"Refresh",
                         "min":"Minimize","quit":"Quit","inc_toggle":"Toggle incoming",
-                        "alarm":"Alarm settings","sort":"Sort order"}
+                        "alarm":"Alarm settings","sort":"Sort order","rooms":"Abyssal room tracker"}
             self.hover_char = None
             text = tooltips.get(header)
             if text: self.tooltip.show(e.x_root, e.y_root, text)

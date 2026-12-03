@@ -520,28 +520,168 @@ GLOBAL_ROOM_TRACKER = AbyssalRoomTracker()
 # 3. WINDOW 2: ABYSSAL ROOM & ENEMY ROSTER POPUP
 # ==============================================================================
 import tkinter as tk
-from tkinter import ttk
+
+# Same look as the main EVE DPS panel (see EVE_DPS.py C_BG / C_BORDER / TRANSPARENT / RADIUS)
+PANEL_BG = "#0f1923"
+PANEL_BORDER = "#1e3a5f"
+PANEL_TRANSPARENT = "#010101"
+PANEL_RADIUS = 14
+PANEL_ICON = "#6f8aa3"
+UI_FILE = os.path.join(DATA_DIR, "abyssal_ui.json")
 
 
-class RoomTrackerWindow(tk.Toplevel):
+def _rrect_points(x1, y1, x2, y2, r):
+    return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+            x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+
+
+class PanelWindow(tk.Toplevel):
+    """Borderless, see-through rounded panel matching the main DPS window.
+
+    Subclasses put their header widgets in self.bar (pack side="right" for buttons;
+    they land left of the close button) and their content in self.body.
+    Drag the title bar to move, drag the ◢ corner to resize; position is remembered.
+    """
+
+    def __init__(self, master, title, default_size, min_size):
+        super().__init__(master)
+        self.title(title)
+        self._min_w, self._min_h = min_size
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.configure(bg=PANEL_TRANSPARENT)
+        self.attributes("-transparentcolor", PANEL_TRANSPARENT)
+        try:
+            alpha = float(master.winfo_toplevel().attributes("-alpha"))
+        except Exception:
+            alpha = 0.92
+        # Note: no transient() here; on Windows a transient + overrideredirect window never shows.
+        self.attributes("-alpha", alpha)
+
+        self.geometry(self._saved_geometry(default_size, master))
+
+        self._bg = tk.Canvas(self, bg=PANEL_TRANSPARENT, highlightthickness=0)
+        self._bg.place(x=0, y=0, relwidth=1, relheight=1)
+        self.bind("<Configure>", self._redraw_bg, add="+")
+
+        inner = tk.Frame(self, bg=PANEL_BG)
+        inner.place(x=6, y=4, relwidth=1, relheight=1, width=-12, height=-8)
+
+        self.bar = tk.Frame(inner, bg=PANEL_BG, padx=4, pady=4)
+        self.bar.pack(fill="x")
+        self.title_label = tk.Label(
+            self.bar, text=title.upper(), bg=PANEL_BG, fg="#90caf9", font=("Consolas", 10, "bold")
+        )
+        self.title_label.pack(side="left")
+        close = tk.Label(self.bar, text="✕", bg=PANEL_BG, fg=PANEL_ICON,
+                         font=("Segoe UI Symbol", 10), cursor="hand2", padx=4)
+        close.pack(side="right", padx=(6, 0))
+        close.bind("<Button-1>", lambda _e: self.close())
+        close.bind("<Enter>", lambda _e: close.configure(fg="#ff8a80"))
+        close.bind("<Leave>", lambda _e: close.configure(fg=PANEL_ICON))
+        for w in (self.bar, self.title_label):
+            w.bind("<ButtonPress-1>", self._move_start)
+            w.bind("<B1-Motion>", self._move)
+            w.bind("<ButtonRelease-1>", lambda _e: self._save_geometry())
+
+        self.body = tk.Frame(inner, bg=PANEL_BG)
+        self.body.pack(fill="both", expand=True)
+
+        grip = tk.Label(inner, text="◢", bg=PANEL_BG, fg="#2c4a66", font=("Segoe UI Symbol", 8), cursor="size_nw_se")
+        grip.place(relx=1.0, rely=1.0, anchor="se")
+        grip.bind("<ButtonPress-1>", self._resize_start)
+        grip.bind("<B1-Motion>", self._resize)
+        grip.bind("<ButtonRelease-1>", lambda _e: self._save_geometry())
+
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+    # -- geometry ---------------------------------------------------------------
+    def _ui_key(self):
+        return type(self).__name__
+
+    def _saved_geometry(self, default_size, master):
+        geo = _read_json(UI_FILE, {}).get(self._ui_key())
+        if isinstance(geo, str) and geo:
+            return geo
+        w, h = default_size
+        try:
+            top = master.winfo_toplevel()
+            x, y = top.winfo_rootx() + 30, top.winfo_rooty() + 30
+        except Exception:
+            x, y = 160, 160
+        return f"{w}x{h}+{x}+{y}"
+
+    def _save_geometry(self):
+        try:
+            data = _read_json(UI_FILE, {})
+            data[self._ui_key()] = self.geometry()
+            _write_json(UI_FILE, data)
+        except Exception:
+            pass
+
+    def close(self):
+        self._save_geometry()
+        self.destroy()
+
+    def _redraw_bg(self, event=None):
+        if event is not None and event.widget is not self:
+            return
+        w, h = self.winfo_width(), self.winfo_height()
+        self._bg.delete("all")
+        self._bg.create_polygon(_rrect_points(1, 1, w - 1, h - 1, PANEL_RADIUS), smooth=True,
+                                fill=PANEL_BG, outline=PANEL_BORDER, width=1.4)
+
+    def _move_start(self, e):
+        self._mx, self._my = e.x_root - self.winfo_x(), e.y_root - self.winfo_y()
+
+    def _move(self, e):
+        self.geometry(f"+{e.x_root - self._mx}+{e.y_root - self._my}")
+
+    def _resize_start(self, e):
+        self._rx, self._ry = e.x_root, e.y_root
+        self._rw, self._rh = self.winfo_width(), self.winfo_height()
+
+    def _resize(self, e):
+        w = max(self._min_w, self._rw + e.x_root - self._rx)
+        h = max(self._min_h, self._rh + e.y_root - self._ry)
+        self.geometry(f"{w}x{h}")
+
+
+class DarkDropdown(tk.Menubutton):
+    """Dark replacement for ttk.Combobox (which ignores colours on Windows). get()/set() like a Combobox."""
+
+    def __init__(self, master, values, width, on_select):
+        self._var = tk.StringVar(master, "")
+        super().__init__(
+            master, textvariable=self._var, width=width, anchor="w", relief="flat",
+            bg="#162838", fg="#eceff1", activebackground="#1f3b52", activeforeground="#ffffff",
+            disabledforeground="#3e5568", font=("Consolas", 9), padx=6, pady=1,
+            indicatoron=True, cursor="hand2", highlightthickness=0,
+        )
+        menu = tk.Menu(self, tearoff=0, bg="#0f1923", fg="#cfd8dc", activebackground="#1e3a5f",
+                       activeforeground="#ffffff", font=("Consolas", 9), bd=0, relief="flat")
+        for value in values:
+            menu.add_command(label=value or "(none)", command=lambda v=value: self._pick(v))
+        self.configure(menu=menu)
+        self._on_select = on_select
+
+    def _pick(self, value):
+        self._var.set(value)
+        self._on_select()
+
+    def get(self):
+        return self._var.get()
+
+    def set(self, value):
+        self._var.set(value)
+
+
+class RoomTrackerWindow(PanelWindow):
     """Floating dark-themed window displaying per-room damage, clear times, and enemy counts."""
 
     def __init__(self, master):
-        super().__init__(master)
-        self.title("Abyssal Room Tracker")
-        self.attributes("-topmost", True)
-        self.configure(bg="#0d141c")
-        self.geometry("620x420")
-        self.minsize(520, 280)
-
-        # Top control bar
-        top_bar = tk.Frame(self, bg="#131e29", pady=6, padx=8)
-        top_bar.pack(fill="x")
-
-        tk.Label(
-            top_bar, text="ABYSSAL ROOM & ENEMY TRACKER",
-            bg="#131e29", fg="#90caf9", font=("Consolas", 10, "bold")
-        ).pack(side="left")
+        super().__init__(master, "Abyssal Room Tracker", (620, 420), (520, 280))
+        top_bar = self.bar
 
         tk.Button(
             top_bar, text="Reset Run", command=self._reset_run,
@@ -562,12 +702,12 @@ class RoomTrackerWindow(tk.Toplevel):
         ).pack(side="right")
 
         # Scrollable text display
-        body_frame = tk.Frame(self, bg="#0d141c", padx=8, pady=6)
+        body_frame = tk.Frame(self.body, bg=PANEL_BG, padx=4, pady=2)
         body_frame.pack(fill="both", expand=True)
 
         self.text = tk.Text(
-            body_frame, bg="#0d141c", fg="#cfd8dc",
-            font=("Consolas", 9), relief="flat", wrap="word",
+            body_frame, bg=PANEL_BG, fg="#cfd8dc",
+            font=("Consolas", 9), relief="flat", wrap="word", highlightthickness=0,
             state="disabled", padx=4, pady=4
         )
         scrollbar = tk.Scrollbar(body_frame, command=self.text.yview)
@@ -681,18 +821,13 @@ class RoomTrackerWindow(tk.Toplevel):
             self.after(500, self._refresh_loop)
 
 
-class RunHistoryWindow(tk.Toplevel):
+class RunHistoryWindow(PanelWindow):
     """Day-by-day history of saved 3-room runs: tag weather/tier, day summary, per-tier stats."""
 
     POLL_MS = 2000
 
     def __init__(self, master):
-        super().__init__(master)
-        self.title("Abyssal Run History")
-        self.attributes("-topmost", True)
-        self.configure(bg="#0d141c")
-        self.geometry("760x600")
-        self.minsize(660, 460)
+        super().__init__(master, "Abyssal Run History", (760, 600), (660, 460))
 
         self._dates = []
         self._grouped = {}
@@ -701,25 +836,19 @@ class RunHistoryWindow(tk.Toplevel):
         self._stats_mode = False
         self._cache_key = None
 
-        top_bar = tk.Frame(self, bg="#131e29", pady=6, padx=8)
-        top_bar.pack(fill="x")
-        tk.Label(
-            top_bar, text="ABYSSAL RUN HISTORY",
-            bg="#131e29", fg="#90caf9", font=("Consolas", 10, "bold")
-        ).pack(side="left")
         self.stats_btn = tk.Button(
-            top_bar, text="Tier/Weather Stats", command=self._toggle_stats,
+            self.bar, text="Tier/Weather Stats", command=self._toggle_stats,
             bg="#162838", fg="#90caf9", activebackground="#1f3b52",
             font=("Consolas", 8, "bold"), relief="flat", padx=8, pady=2, cursor="hand2"
         )
         self.stats_btn.pack(side="right")
 
-        lists = tk.Frame(self, bg="#0d141c", padx=8, pady=6)
+        lists = tk.Frame(self.body, bg=PANEL_BG, padx=8, pady=6)
         lists.pack(fill="x")
 
-        date_col = tk.Frame(lists, bg="#0d141c")
+        date_col = tk.Frame(lists, bg=PANEL_BG)
         date_col.pack(side="left", fill="y", padx=(0, 8))
-        tk.Label(date_col, text="DAY", bg="#0d141c", fg="#607d8b", font=("Consolas", 8, "bold")).pack(anchor="w")
+        tk.Label(date_col, text="DAY", bg=PANEL_BG, fg="#607d8b", font=("Consolas", 8, "bold")).pack(anchor="w")
         self.date_list = tk.Listbox(
             date_col, width=20, height=8, bg="#101820", fg="#cfd8dc",
             selectbackground="#1e3a5f", selectforeground="#ffffff",
@@ -729,11 +858,11 @@ class RunHistoryWindow(tk.Toplevel):
         self.date_list.pack(fill="y")
         self.date_list.bind("<<ListboxSelect>>", lambda _e: self._show_date())
 
-        run_col = tk.Frame(lists, bg="#0d141c")
+        run_col = tk.Frame(lists, bg=PANEL_BG)
         run_col.pack(side="left", fill="both", expand=True)
         tk.Label(
             run_col, text="RUNS   (? = weather/tier not set)",
-            bg="#0d141c", fg="#607d8b", font=("Consolas", 8, "bold")
+            bg=PANEL_BG, fg="#607d8b", font=("Consolas", 8, "bold")
         ).pack(anchor="w")
         self.run_list = tk.Listbox(
             run_col, height=8, bg="#101820", fg="#cfd8dc",
@@ -744,30 +873,24 @@ class RunHistoryWindow(tk.Toplevel):
         self.run_list.pack(fill="both", expand=True)
         self.run_list.bind("<<ListboxSelect>>", lambda _e: self._show_run())
 
-        tag_row = tk.Frame(self, bg="#131e29", padx=8, pady=6)
+        tag_row = tk.Frame(self.body, bg=PANEL_BG, padx=8, pady=6)
         tag_row.pack(fill="x")
-        tk.Label(tag_row, text="Weather", bg="#131e29", fg="#90caf9", font=("Consolas", 9)).pack(side="left")
-        self.weather_box = ttk.Combobox(
-            tag_row, values=[""] + WEATHERS, state="disabled", width=12, font=("Consolas", 9)
-        )
+        tk.Label(tag_row, text="Weather", bg=PANEL_BG, fg="#90caf9", font=("Consolas", 9)).pack(side="left")
+        self.weather_box = DarkDropdown(tag_row, [""] + WEATHERS, 11, self._save_tags)
         self.weather_box.pack(side="left", padx=(6, 16))
-        tk.Label(tag_row, text="Tier", bg="#131e29", fg="#90caf9", font=("Consolas", 9)).pack(side="left")
-        self.tier_box = ttk.Combobox(
-            tag_row, values=[""] + TIERS, state="disabled", width=4, font=("Consolas", 9)
-        )
+        tk.Label(tag_row, text="Tier", bg=PANEL_BG, fg="#90caf9", font=("Consolas", 9)).pack(side="left")
+        self.tier_box = DarkDropdown(tag_row, [""] + TIERS, 3, self._save_tags)
         self.tier_box.pack(side="left", padx=(6, 16))
         tk.Label(
             tag_row, text="Saved on select. Jumps to the next untagged run.",
-            bg="#131e29", fg="#607d8b", font=("Consolas", 8)
+            bg=PANEL_BG, fg="#607d8b", font=("Consolas", 8)
         ).pack(side="left")
-        self.weather_box.bind("<<ComboboxSelected>>", lambda _e: self._save_tags())
-        self.tier_box.bind("<<ComboboxSelected>>", lambda _e: self._save_tags())
 
-        body = tk.Frame(self, bg="#0d141c", padx=8, pady=6)
+        body = tk.Frame(self.body, bg=PANEL_BG, padx=8, pady=6)
         body.pack(fill="both", expand=True)
         self.text = tk.Text(
-            body, bg="#0d141c", fg="#cfd8dc",
-            font=("Consolas", 9), relief="flat", wrap="none",
+            body, bg=PANEL_BG, fg="#cfd8dc",
+            font=("Consolas", 9), relief="flat", wrap="none", highlightthickness=0,
             state="disabled", padx=4, pady=4,
         )
         scrollbar = tk.Scrollbar(body, command=self.text.yview)
@@ -879,8 +1002,8 @@ class RunHistoryWindow(tk.Toplevel):
                 self.weather_box.configure(state="disabled")
                 self.tier_box.configure(state="disabled")
                 return
-            self.weather_box.configure(state="readonly")
-            self.tier_box.configure(state="readonly")
+            self.weather_box.configure(state="normal")
+            self.tier_box.configure(state="normal")
             self.weather_box.set(run.get("weather") or "")
             self.tier_box.set(run.get("tier") or "")
         finally:
