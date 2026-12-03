@@ -1,0 +1,1005 @@
+import json
+import os
+import threading
+import time
+import uuid
+import re
+from datetime import datetime
+
+# ==============================================================================
+# 1. YOUR SHIP PROFILES (Edit these numbers to match your Pyfa fits!)
+# ==============================================================================
+SHIP_PROFILES = {
+    "Retribution Cake": {
+        "max_alpha": 1125.0,     # Max possible single-volley damage from Pyfa
+        "cycle_time": 4.7,       # Weapon cycle time in seconds
+        "max_rep_dps": 69.9,    # Max HP/s your tank can repair
+        "is_vorton": False,
+    },
+    "Redemption Cake": {
+        "max_alpha": 1243.0,
+        "cycle_time": 4.4,
+        "max_rep_dps": 69.9,
+        "is_vorton": False,
+    },
+    "Panda Cake": {
+        "max_alpha": 4590.0,     # Max 10-target Vorton volley
+        "cycle_time": 4.2,       # Vorton Projector cycle time in seconds
+        "max_rep_dps": 63.6,
+        "is_vorton": True,
+    },
+}
+
+DEFAULT_PROFILE = {
+    "max_alpha": 1000.0,
+    "cycle_time": 4.0,
+    "max_rep_dps": 150.0,
+    "is_vorton": False,
+}
+
+FRIENDLY_PILOTS = set(SHIP_PROFILES.keys())
+
+# Regex helpers for log parsing
+ENEMY_MISS_RE = re.compile(r"\(combat\)\s+(.+?)\s+misses you completely", re.IGNORECASE)
+YOU_MISS_RE = re.compile(r"\(combat\)\s+Your\s+.+?\s+misses\s+(.+?)\s+completely", re.IGNORECASE)
+FULL_TARGET_RE = re.compile(r"<font size=10>to</font>\s*<b>(?:<color=[^>]+>)?([^<]+)</b>", re.IGNORECASE)
+INCOMING_ATTACKER_RE = re.compile(r"\(combat\)\s*<color=[^>]+><b>\d+</b>\s*<color=[^>]+><font size=10>from</font>\s*<b>(?:<color=[^>]+>)?([^<]+)</b>", re.IGNORECASE)
+
+DATA_DIR = os.path.join(os.path.expanduser("~"), ".eve_multi_tools")
+RUNS_FILE = os.path.join(DATA_DIR, "abyssal_runs.json")
+LIVE_FILE = os.path.join(DATA_DIR, "abyssal_live_run.json")
+
+WEATHERS = ["Dark", "Electrical", "Exotic", "Firestorm", "Gamma"]
+TIERS = ["0", "1", "2", "3", "4", "5", "6"]
+WALL_FMT = "%Y-%m-%d %H:%M:%S"
+
+
+def _read_json(path, fallback):
+    if not os.path.exists(path):
+        return fallback
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, type(fallback)) else fallback
+    except Exception:
+        return fallback
+
+
+def _write_json(path, payload):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+def load_runs(path=None):
+    data = _read_json(path or RUNS_FILE, {"runs": []})
+    runs = data.get("runs", []) if isinstance(data, dict) else []
+    return [r for r in runs if isinstance(r, dict) and r.get("id")]
+
+
+def save_runs(runs, path=None):
+    _write_json(path or RUNS_FILE, {"runs": runs})
+
+
+_runs_cache = {"key": None, "runs": []}
+
+
+def load_runs_cached(path=None):
+    """load_runs, but only re-reads the file when it changes (for UI refresh loops)."""
+    path = path or RUNS_FILE
+    try:
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = (path, None, None)
+    if _runs_cache["key"] != key:
+        _runs_cache["key"] = key
+        _runs_cache["runs"] = load_runs(path)
+    return _runs_cache["runs"]
+
+
+def load_live_rooms(path=None):
+    data = _read_json(path or LIVE_FILE, {"rooms": []})
+    rooms = data.get("rooms", []) if isinstance(data, dict) else []
+    return [r for r in rooms if isinstance(r, dict)]
+
+
+def save_live_rooms(rooms, path=None):
+    _write_json(path or LIVE_FILE, {"rooms": rooms})
+
+
+def clear_live_rooms(path=None):
+    path = path or LIVE_FILE
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except Exception:
+        pass
+
+
+def snapshot_room(room: dict) -> dict:
+    if "enemies" in room and "dmg_by_enemy" not in room:
+        enemies = list(room.get("enemies") or [])
+    else:
+        dmg_map = room.get("dmg_by_enemy", {})
+        cnt_map = room.get("max_tick_hits", {})
+        enemies = [
+            {
+                "name": name,
+                "count": max(1, int(cnt_map.get(name, 1))),
+                "dmg": dmg,
+            }
+            for name, dmg in sorted(dmg_map.items(), key=lambda kv: kv[1], reverse=True)
+        ]
+    return {
+        "room_num": int(room.get("room_num", 0)),
+        "started_at": str(room.get("started_at", "")),
+        "duration_sec": float(room.get("duration_sec", 0.0)),
+        "total_enemy_dmg": float(room.get("total_enemy_dmg", 0.0)),
+        "friendly_fire_dmg": float(room.get("friendly_fire_dmg", 0.0)),
+        "dmg_by_char": {str(k): float(v) for k, v in (room.get("dmg_by_char") or {}).items()},
+        "enemies": enemies,
+    }
+
+
+def build_run(rooms) -> dict:
+    rooms = [snapshot_room(r) for r in rooms[:3]]
+    return {
+        "id": uuid.uuid4().hex,
+        "started_at": rooms[0].get("started_at", "") if rooms else "",
+        "ended_at": datetime.now().strftime(WALL_FMT),
+        "weather": "",
+        "tier": "",
+        "rooms": rooms,
+    }
+
+
+def append_run(run, path=None):
+    runs = load_runs(path)
+    runs.append(run)
+    save_runs(runs, path)
+    return run
+
+
+def update_run_tags(run_id, weather=None, tier=None, path=None):
+    runs = load_runs(path)
+    for run in runs:
+        if run.get("id") != run_id:
+            continue
+        if weather is not None:
+            run["weather"] = weather if weather in WEATHERS else ""
+        if tier is not None:
+            run["tier"] = tier if tier in TIERS else ""
+        save_runs(runs, path)
+        return run
+    return None
+
+
+def runs_by_date(runs):
+    grouped = {}
+    for run in runs:
+        day = str(run.get("ended_at", ""))[:10]
+        if len(day) != 10:
+            continue
+        grouped.setdefault(day, []).append(run)
+    for day_runs in grouped.values():
+        day_runs.sort(key=lambda r: r.get("ended_at", ""), reverse=True)
+    return grouped
+
+
+def fmt_duration(seconds) -> str:
+    total = int(round(float(seconds or 0)))
+    minutes, secs = divmod(max(0, total), 60)
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def _parse_wall(value):
+    try:
+        return datetime.strptime(str(value), WALL_FMT)
+    except (TypeError, ValueError):
+        return None
+
+
+def is_tagged(run) -> bool:
+    return bool(run.get("weather")) and bool(run.get("tier"))
+
+
+def run_tag_label(run) -> str:
+    tier = str(run.get("tier") or "")
+    weather = str(run.get("weather") or "")
+    return " ".join(part for part in ([f"T{tier}"] if tier else []) + ([weather] if weather else []))
+
+
+def run_totals(run) -> dict:
+    """Aggregated numbers for one saved run."""
+    rooms = run.get("rooms") or []
+    combat_sec = sum(float(r.get("duration_sec", 0.0)) for r in rooms)
+    dmg = sum(float(r.get("total_enemy_dmg", 0.0)) for r in rooms)
+    ff = sum(float(r.get("friendly_fire_dmg", 0.0)) for r in rooms)
+    by_char = {}
+    for r in rooms:
+        for char, val in (r.get("dmg_by_char") or {}).items():
+            by_char[char] = by_char.get(char, 0.0) + float(val)
+    start = _parse_wall(run.get("started_at"))
+    end = _parse_wall(run.get("ended_at"))
+    elapsed = (end - start).total_seconds() if (start and end and end >= start) else None
+    return {
+        "combat_sec": combat_sec,
+        "elapsed_sec": elapsed,
+        "dmg": dmg,
+        "ff": ff,
+        "dps": dmg / combat_sec if combat_sec > 0 else 0.0,
+        "dmg_by_char": by_char,
+    }
+
+
+def day_summary(runs) -> dict:
+    totals = [run_totals(r) for r in runs]
+    times = [t["combat_sec"] for t in totals if t["combat_sec"] > 0]
+    combat = sum(t["combat_sec"] for t in totals)
+    dmg = sum(t["dmg"] for t in totals)
+    return {
+        "count": len(runs),
+        "untagged": sum(1 for r in runs if not is_tagged(r)),
+        "combat_sec": combat,
+        "avg_sec": (sum(times) / len(times)) if times else 0.0,
+        "fastest_sec": min(times) if times else 0.0,
+        "slowest_sec": max(times) if times else 0.0,
+        "dmg": dmg,
+        "dps": dmg / combat if combat > 0 else 0.0,
+    }
+
+
+def tier_weather_stats(runs) -> list:
+    """One row per tier+weather combo across all runs; untagged runs grouped last."""
+    groups = {}
+    for run in runs:
+        key = (str(run.get("tier") or ""), str(run.get("weather") or "")) if is_tagged(run) else None
+        groups.setdefault(key, []).append(run)
+    rows = []
+    for key, group in groups.items():
+        s = day_summary(group)
+        rows.append({
+            "label": f"T{key[0]} {key[1]}" if key else "Untagged",
+            "sort": (0, int(key[0]) if key[0].isdigit() else 99, key[1]) if key else (1, 0, ""),
+            "count": s["count"],
+            "avg_sec": s["avg_sec"],
+            "best_sec": s["fastest_sec"],
+            "dps": s["dps"],
+        })
+    rows.sort(key=lambda row: row["sort"])
+    return rows
+
+
+def untagged_today(runs) -> int:
+    today = datetime.now().strftime("%Y-%m-%d")
+    return sum(1 for r in runs if str(r.get("ended_at", ""))[:10] == today and not is_tagged(r))
+
+
+def run_summary_line(run) -> str:
+    ended = str(run.get("ended_at", ""))
+    clock = ended[11:16] if len(ended) >= 16 else "--:--"
+    tag = run_tag_label(run) if is_tagged(run) else f"? {run_tag_label(run)}".rstrip()
+    t = run_totals(run)
+    return f"{clock}   {tag:<20} {t['dmg']:>12,.0f} dmg   {fmt_duration(t['combat_sec']):>7}   {t['dps']:>7,.0f} dps"
+
+
+class PilotCombatMonitor:
+    """Tracks live weapon application (Alpha bar), cycle timeouts, and active tank overload."""
+
+    def __init__(self, char_name: str):
+        self.char_name = char_name
+        self.profile = SHIP_PROFILES.get(char_name, DEFAULT_PROFILE)
+
+        # Current volley grouping (groups multi-arc Vorton hits sharing the same EVE timestamp)
+        self._current_volley_ts = None
+        self._current_volley_enemy_dmg = 0.0
+        self._current_volley_ff_dmg = 0.0
+        self._current_volley_arcs = 0
+        self._current_volley_useful_arcs = 0
+
+        # Last completed/active volley stats shown on the Alpha bar
+        self.last_volley_dmg = 0.0
+        self.last_volley_ff = 0.0
+        self.last_volley_arcs = 0
+        self.last_volley_useful_arcs = 0
+        self.last_shot_mono = 0.0
+        self.missed_last_shot = False
+
+        # Fast rolling incoming damage window (4 seconds) for instant tank overload alerts
+        self._fast_inc_hits = []
+
+    def record_outgoing_hit(self, eve_ts, dmg: float, raw_line: str):
+        mono_now = time.monotonic()
+        m = FULL_TARGET_RE.search(raw_line)
+        full_target = m.group(1).strip() if m else ""
+
+        is_friendly = any(pilot in full_target for pilot in FRIENDLY_PILOTS)
+        is_weather = "weather" in full_target.lower() or dmg == 0
+
+        if self._current_volley_ts != eve_ts:
+            self._current_volley_ts = eve_ts
+            self._current_volley_enemy_dmg = 0.0
+            self._current_volley_ff_dmg = 0.0
+            self._current_volley_arcs = 0
+            self._current_volley_useful_arcs = 0
+
+        self._current_volley_arcs += 1
+        if is_friendly:
+            self._current_volley_ff_dmg += dmg
+        elif not is_weather:
+            self._current_volley_enemy_dmg += dmg
+            self._current_volley_useful_arcs += 1
+
+        self.last_volley_dmg = self._current_volley_enemy_dmg
+        self.last_volley_ff = self._current_volley_ff_dmg
+        self.last_volley_arcs = self._current_volley_arcs
+        self.last_volley_useful_arcs = self._current_volley_useful_arcs
+        self.last_shot_mono = mono_now
+        self.missed_last_shot = False
+
+    def record_outgoing_miss(self):
+        self.last_volley_dmg = 0.0
+        self.last_volley_ff = 0.0
+        self.last_volley_arcs = 0
+        self.last_volley_useful_arcs = 0
+        self.last_shot_mono = time.monotonic()
+        self.missed_last_shot = True
+
+    def record_incoming_hit(self, dmg: float):
+        self._fast_inc_hits.append((time.monotonic(), dmg))
+
+    def get_live_metrics(self) -> dict:
+        mono_now = time.monotonic()
+        cycle_timeout = self.profile["cycle_time"] + 1.5
+
+        if self.missed_last_shot or (mono_now - self.last_shot_mono) > cycle_timeout:
+            active_alpha_dmg = 0.0
+            alpha_ratio = 0.0
+            is_firing = False
+        else:
+            active_alpha_dmg = self.last_volley_dmg
+            max_alpha = max(1.0, self.profile["max_alpha"])
+            alpha_ratio = active_alpha_dmg / max_alpha
+            is_firing = True
+
+        window_sec = 4.0
+        cutoff = mono_now - window_sec
+        self._fast_inc_hits = [(t, d) for t, d in self._fast_inc_hits if t >= cutoff]
+
+        live_inc_dps = (sum(d for _, d in self._fast_inc_hits) / window_sec) if self._fast_inc_hits else 0.0
+        max_rep = max(1.0, self.profile["max_rep_dps"])
+        tank_ratio = live_inc_dps / max_rep
+        tank_overloaded = live_inc_dps > max_rep
+
+        return {
+            "is_firing": is_firing,
+            "active_alpha_dmg": active_alpha_dmg,
+            "max_alpha": self.profile["max_alpha"],
+            "alpha_ratio": alpha_ratio,
+            "friendly_fire_volley": self.last_volley_ff,
+            "vorton_arcs": f"{self.last_volley_useful_arcs}/{self.last_volley_arcs}" if self.profile["is_vorton"] else "",
+            "live_inc_dps": live_inc_dps,
+            "max_rep_dps": self.profile["max_rep_dps"],
+            "tank_ratio": tank_ratio,
+            "tank_overloaded": tank_overloaded,
+        }
+
+
+class AbyssalRoomTracker:
+    """Groups fleet combat across all 3 characters into Rooms/Fights and estimates enemy counts."""
+
+    ROOM_IDLE_TIMEOUT = 30.0  # Seconds of zero combat before locking in a room clear
+
+    def __init__(self):
+        # Called from every character's log-reader thread and from the UI thread.
+        self._lock = threading.RLock()
+        self.rooms = load_live_rooms()  # Finalized rooms of the unfinished run
+        self.active_room = None         # Currently active room dict
+        if len(self.rooms) >= 3:
+            self._commit_run()
+
+    def _new_room(self, room_num: int):
+        return {
+            "room_num": room_num,
+            "started_at": datetime.now().strftime(WALL_FMT),
+            "start_mono": time.monotonic(),
+            "last_event_mono": time.monotonic(),
+            "total_enemy_dmg": 0.0,
+            "friendly_fire_dmg": 0.0,
+            "dmg_by_char": {},        # our char_name -> enemy dmg dealt
+            "dmg_by_enemy": {},       # enemy_name -> total dmg taken
+            "max_tick_hits": {},      # enemy_name -> highest simultaneous count seen in 1 tick
+            "_tick_bucket": {},       # (eve_ts, source_char, direction, enemy_name) -> count
+        }
+
+    def view(self):
+        """Thread-safe copy of (finished rooms, active room or None) for the UI."""
+        with self._lock:
+            rooms = [dict(r) for r in self.rooms]
+            active = None
+            if self.active_room:
+                a = self.active_room
+                active = {k: v for k, v in a.items() if k != "_tick_bucket"}
+                for k in ("dmg_by_char", "dmg_by_enemy", "max_tick_hits"):
+                    active[k] = dict(a[k])
+            return rooms, active
+
+    def _ensure_active_room(self):
+        now = time.monotonic()
+        if self.active_room and (now - self.active_room["last_event_mono"]) > self.ROOM_IDLE_TIMEOUT:
+            self.finalize_room()
+        if self.active_room is None:
+            self.active_room = self._new_room(len(self.rooms) + 1)
+        self.active_room["last_event_mono"] = now
+
+    def finalize_room(self):
+        with self._lock:
+            if not self.active_room:
+                return
+            r = self.active_room
+            r["duration_sec"] = max(1.0, r["last_event_mono"] - r["start_mono"])
+            self.rooms.append(snapshot_room(r))
+            self.active_room = None
+            self._after_room_locked()
+
+    def _after_room_locked(self):
+        if len(self.rooms) >= 3:
+            self._commit_run()
+        else:
+            save_live_rooms(self.rooms)
+
+    def _commit_run(self):
+        if len(self.rooms) < 3:
+            return
+        append_run(build_run(self.rooms))
+        self.rooms = []
+        self.active_room = None
+        clear_live_rooms()
+
+    def record_outgoing(self, char_name: str, eve_ts, dmg: float, raw_line: str):
+        m = FULL_TARGET_RE.search(raw_line)
+        full_target = m.group(1).strip() if m else "Unknown"
+
+        if "weather" in full_target.lower() or dmg == 0:
+            return
+
+        with self._lock:
+            self._ensure_active_room()
+            r = self.active_room
+
+            if any(pilot in full_target for pilot in FRIENDLY_PILOTS):
+                r["friendly_fire_dmg"] += dmg
+                return
+
+            # Clean enemy name
+            enemy_name = full_target
+            r["total_enemy_dmg"] += dmg
+            r["dmg_by_enemy"][enemy_name] = r["dmg_by_enemy"].get(enemy_name, 0.0) + dmg
+            r["dmg_by_char"][char_name] = r["dmg_by_char"].get(char_name, 0.0) + dmg
+
+            # Vorton multi-arc counting: within 1 EVE timestamp, each arc hits a distinct rat
+            key = (eve_ts, char_name, "out", enemy_name)
+            r["_tick_bucket"][key] = r["_tick_bucket"].get(key, 0) + 1
+            if r["_tick_bucket"][key] > r["max_tick_hits"].get(enemy_name, 0):
+                r["max_tick_hits"][enemy_name] = r["_tick_bucket"][key]
+
+    def record_enemy_presence(self, char_name: str, eve_ts, enemy_name: str):
+        """Counts enemies firing on a pilot within the same game tick (even if they miss)."""
+        enemy_name = enemy_name.strip()
+        if not enemy_name or any(pilot in enemy_name for pilot in FRIENDLY_PILOTS):
+            return
+
+        with self._lock:
+            self._ensure_active_room()
+            r = self.active_room
+            r["dmg_by_enemy"].setdefault(enemy_name, 0.0)
+
+            key = (eve_ts, char_name, "in", enemy_name)
+            r["_tick_bucket"][key] = r["_tick_bucket"].get(key, 0) + 1
+            if r["_tick_bucket"][key] > r["max_tick_hits"].get(enemy_name, 0):
+                r["max_tick_hits"][enemy_name] = r["_tick_bucket"][key]
+
+    def check_idle(self):
+        with self._lock:
+            if self.active_room and (time.monotonic() - self.active_room["last_event_mono"]) > self.ROOM_IDLE_TIMEOUT:
+                self.finalize_room()
+
+    def reset(self):
+        with self._lock:
+            self.rooms = []
+            self.active_room = None
+            clear_live_rooms()
+
+
+# Shared singleton room tracker across all 3 pilots
+GLOBAL_ROOM_TRACKER = AbyssalRoomTracker()
+# ==============================================================================
+# 3. WINDOW 2: ABYSSAL ROOM & ENEMY ROSTER POPUP
+# ==============================================================================
+import tkinter as tk
+from tkinter import ttk
+
+
+class RoomTrackerWindow(tk.Toplevel):
+    """Floating dark-themed window displaying per-room damage, clear times, and enemy counts."""
+
+    def __init__(self, master):
+        super().__init__(master)
+        self.title("Abyssal Room Tracker")
+        self.attributes("-topmost", True)
+        self.configure(bg="#0d141c")
+        self.geometry("620x420")
+        self.minsize(520, 280)
+
+        # Top control bar
+        top_bar = tk.Frame(self, bg="#131e29", pady=6, padx=8)
+        top_bar.pack(fill="x")
+
+        tk.Label(
+            top_bar, text="ABYSSAL ROOM & ENEMY TRACKER",
+            bg="#131e29", fg="#90caf9", font=("Consolas", 10, "bold")
+        ).pack(side="left")
+
+        tk.Button(
+            top_bar, text="Reset Run", command=self._reset_run,
+            bg="#2b1414", fg="#ff8a80", activebackground="#4a1c1c",
+            font=("Consolas", 8, "bold"), relief="flat", padx=8, pady=2, cursor="hand2"
+        ).pack(side="right", padx=(4, 0))
+
+        tk.Button(
+            top_bar, text="History", command=self._open_history,
+            bg="#162838", fg="#90caf9", activebackground="#1f3b52",
+            font=("Consolas", 8, "bold"), relief="flat", padx=8, pady=2, cursor="hand2"
+        ).pack(side="right", padx=(4, 0))
+
+        tk.Button(
+            top_bar, text="Lock Room", command=self._force_finish_room,
+            bg="#162838", fg="#80cbc4", activebackground="#1f3b52",
+            font=("Consolas", 8, "bold"), relief="flat", padx=8, pady=2, cursor="hand2"
+        ).pack(side="right")
+
+        # Scrollable text display
+        body_frame = tk.Frame(self, bg="#0d141c", padx=8, pady=6)
+        body_frame.pack(fill="both", expand=True)
+
+        self.text = tk.Text(
+            body_frame, bg="#0d141c", fg="#cfd8dc",
+            font=("Consolas", 9), relief="flat", wrap="word",
+            state="disabled", padx=4, pady=4
+        )
+        scrollbar = tk.Scrollbar(body_frame, command=self.text.yview)
+        self.text.configure(yscrollcommand=scrollbar.set)
+
+        scrollbar.pack(side="right", fill="y")
+        self.text.pack(side="left", fill="both", expand=True)
+
+        # Text color tags
+        self.text.tag_configure("room_hdr", foreground="#64b5f6", font=("Consolas", 10, "bold"))
+        self.text.tag_configure("active_hdr", foreground="#81c784", font=("Consolas", 10, "bold"))
+        self.text.tag_configure("stat", foreground="#eceff1", font=("Consolas", 9, "bold"))
+        self.text.tag_configure("enemy", foreground="#ffd54f", font=("Consolas", 9))
+        self.text.tag_configure("ff", foreground="#ef9a9a", font=("Consolas", 8))
+        self.text.tag_configure("muted", foreground="#607d8b", font=("Consolas", 9))
+        self.text.tag_configure("notice", foreground="#80cbc4", font=("Consolas", 9, "bold"))
+
+        self._refresh_loop()
+
+    def _open_history(self):
+        if getattr(self, "_history_win", None) and self._history_win.winfo_exists():
+            self._history_win.lift()
+            return
+        self._history_win = RunHistoryWindow(self)
+
+    def _reset_run(self):
+        GLOBAL_ROOM_TRACKER.reset()
+        self.refresh_view()
+
+    def _force_finish_room(self):
+        GLOBAL_ROOM_TRACKER.finalize_room()
+        self.refresh_view()
+
+    def _render_room_block(self, r: dict, is_active: bool):
+        if is_active:
+            dur = max(1.0, time.monotonic() - r["start_mono"])
+            hdr = f"▶ ROOM {r['room_num']}  [IN COMBAT — {dur:.0f}s]\n"
+            tag = "active_hdr"
+        else:
+            dur = r.get("duration_sec", 1.0)
+            hdr = f"■ ROOM {r['room_num']}  [CLEARED in {dur:.1f}s]\n"
+            tag = "room_hdr"
+
+        tot_dmg = r.get("total_enemy_dmg", 0.0)
+        ff_dmg = r.get("friendly_fire_dmg", 0.0)
+        eff_dps = tot_dmg / max(1.0, dur)
+
+        self.text.insert("end", hdr, tag)
+        self.text.insert(
+            "end",
+            f"   Damage to Clear: {tot_dmg:,.0f}   |   Fleet DPS: {eff_dps:,.1f}\n",
+            "stat"
+        )
+        if ff_dmg > 0:
+            self.text.insert("end", f"   Friendly Vorton Splash: {ff_dmg:,.0f}\n", "ff")
+
+        for enemy in snapshot_room(r)["enemies"]:
+            self.text.insert(
+                "end",
+                f"     • {enemy['count']}x {enemy['name']:<26} ({enemy['dmg']:,.0f} dmg)\n",
+                "enemy"
+            )
+        self.text.insert("end", "\n")
+
+    def refresh_view(self):
+        GLOBAL_ROOM_TRACKER.check_idle()
+        rooms, active = GLOBAL_ROOM_TRACKER.view()
+
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+
+        untagged = untagged_today(load_runs_cached())
+        if untagged:
+            self.text.insert(
+                "end",
+                f"{untagged} untagged run{'s' if untagged != 1 else ''} today. Click History to set weather and tier.\n\n",
+                "notice",
+            )
+
+        if not (rooms or active):
+            self.text.insert(
+                "end",
+                "Waiting for combat...\n\n"
+                "• Engage rats in Room 1 to start tracking automatically.\n"
+                f"• Each room locks {GLOBAL_ROOM_TRACKER.ROOM_IDLE_TIMEOUT:.0f}s after the last rat dies (or click 'Lock Room').\n"
+                "• A run is saved to History when room 3 locks.\n"
+                "• Enemy counts use Vorton multi-arcs + simultaneous enemy volleys.",
+                "muted"
+            )
+        else:
+            if active:
+                self._render_room_block(active, is_active=True)
+
+            for r in reversed(rooms):
+                self._render_room_block(r, is_active=False)
+
+            # Run total summary footer if 2+ rooms exist
+            all_rooms = list(rooms)
+            if active:
+                all_rooms.append(active)
+            if len(all_rooms) >= 2:
+                run_dmg = sum(x.get("total_enemy_dmg", 0.0) for x in all_rooms)
+                self.text.insert("end", "──────────────────────────────────────────\n", "muted")
+                self.text.insert("end", f"RUN TOTAL ({len(all_rooms)} Rooms): {run_dmg:,.0f} enemy dmg\n", "stat")
+
+        self.text.configure(state="disabled")
+
+    def _refresh_loop(self):
+        if self.winfo_exists():
+            self.refresh_view()
+            self.after(500, self._refresh_loop)
+
+
+class RunHistoryWindow(tk.Toplevel):
+    """Day-by-day history of saved 3-room runs: tag weather/tier, day summary, per-tier stats."""
+
+    POLL_MS = 2000
+
+    def __init__(self, master):
+        super().__init__(master)
+        self.title("Abyssal Run History")
+        self.attributes("-topmost", True)
+        self.configure(bg="#0d141c")
+        self.geometry("760x600")
+        self.minsize(660, 460)
+
+        self._dates = []
+        self._grouped = {}
+        self._day_runs = []
+        self._loading = False
+        self._stats_mode = False
+        self._cache_key = None
+
+        top_bar = tk.Frame(self, bg="#131e29", pady=6, padx=8)
+        top_bar.pack(fill="x")
+        tk.Label(
+            top_bar, text="ABYSSAL RUN HISTORY",
+            bg="#131e29", fg="#90caf9", font=("Consolas", 10, "bold")
+        ).pack(side="left")
+        self.stats_btn = tk.Button(
+            top_bar, text="Tier/Weather Stats", command=self._toggle_stats,
+            bg="#162838", fg="#90caf9", activebackground="#1f3b52",
+            font=("Consolas", 8, "bold"), relief="flat", padx=8, pady=2, cursor="hand2"
+        )
+        self.stats_btn.pack(side="right")
+
+        lists = tk.Frame(self, bg="#0d141c", padx=8, pady=6)
+        lists.pack(fill="x")
+
+        date_col = tk.Frame(lists, bg="#0d141c")
+        date_col.pack(side="left", fill="y", padx=(0, 8))
+        tk.Label(date_col, text="DAY", bg="#0d141c", fg="#607d8b", font=("Consolas", 8, "bold")).pack(anchor="w")
+        self.date_list = tk.Listbox(
+            date_col, width=20, height=8, bg="#101820", fg="#cfd8dc",
+            selectbackground="#1e3a5f", selectforeground="#ffffff",
+            activestyle="none", relief="flat", highlightthickness=0,
+            font=("Consolas", 9), exportselection=False,
+        )
+        self.date_list.pack(fill="y")
+        self.date_list.bind("<<ListboxSelect>>", lambda _e: self._show_date())
+
+        run_col = tk.Frame(lists, bg="#0d141c")
+        run_col.pack(side="left", fill="both", expand=True)
+        tk.Label(
+            run_col, text="RUNS   (? = weather/tier not set)",
+            bg="#0d141c", fg="#607d8b", font=("Consolas", 8, "bold")
+        ).pack(anchor="w")
+        self.run_list = tk.Listbox(
+            run_col, height=8, bg="#101820", fg="#cfd8dc",
+            selectbackground="#1e3a5f", selectforeground="#ffffff",
+            activestyle="none", relief="flat", highlightthickness=0,
+            font=("Consolas", 9), exportselection=False,
+        )
+        self.run_list.pack(fill="both", expand=True)
+        self.run_list.bind("<<ListboxSelect>>", lambda _e: self._show_run())
+
+        tag_row = tk.Frame(self, bg="#131e29", padx=8, pady=6)
+        tag_row.pack(fill="x")
+        tk.Label(tag_row, text="Weather", bg="#131e29", fg="#90caf9", font=("Consolas", 9)).pack(side="left")
+        self.weather_box = ttk.Combobox(
+            tag_row, values=[""] + WEATHERS, state="disabled", width=12, font=("Consolas", 9)
+        )
+        self.weather_box.pack(side="left", padx=(6, 16))
+        tk.Label(tag_row, text="Tier", bg="#131e29", fg="#90caf9", font=("Consolas", 9)).pack(side="left")
+        self.tier_box = ttk.Combobox(
+            tag_row, values=[""] + TIERS, state="disabled", width=4, font=("Consolas", 9)
+        )
+        self.tier_box.pack(side="left", padx=(6, 16))
+        tk.Label(
+            tag_row, text="Saved on select. Jumps to the next untagged run.",
+            bg="#131e29", fg="#607d8b", font=("Consolas", 8)
+        ).pack(side="left")
+        self.weather_box.bind("<<ComboboxSelected>>", lambda _e: self._save_tags())
+        self.tier_box.bind("<<ComboboxSelected>>", lambda _e: self._save_tags())
+
+        body = tk.Frame(self, bg="#0d141c", padx=8, pady=6)
+        body.pack(fill="both", expand=True)
+        self.text = tk.Text(
+            body, bg="#0d141c", fg="#cfd8dc",
+            font=("Consolas", 9), relief="flat", wrap="none",
+            state="disabled", padx=4, pady=4,
+        )
+        scrollbar = tk.Scrollbar(body, command=self.text.yview)
+        self.text.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.text.pack(side="left", fill="both", expand=True)
+        self.text.tag_configure("title", foreground="#90caf9", font=("Consolas", 10, "bold"))
+        self.text.tag_configure("room_hdr", foreground="#64b5f6", font=("Consolas", 10, "bold"))
+        self.text.tag_configure("stat", foreground="#eceff1", font=("Consolas", 9, "bold"))
+        self.text.tag_configure("char", foreground="#80cbc4", font=("Consolas", 9))
+        self.text.tag_configure("enemy", foreground="#ffd54f", font=("Consolas", 9))
+        self.text.tag_configure("ff", foreground="#ef9a9a", font=("Consolas", 8))
+        self.text.tag_configure("muted", foreground="#607d8b", font=("Consolas", 9))
+
+        self._reload()
+        self.after(self.POLL_MS, self._poll)
+
+    # ---------------------------------------------------------------- data
+
+    def _poll(self):
+        if not self.winfo_exists():
+            return
+        load_runs_cached()
+        if _runs_cache["key"] != self._cache_key:
+            self._reload(keep_selection=True)
+        self.after(self.POLL_MS, self._poll)
+
+    def _selected_run(self):
+        sel = self.run_list.curselection()
+        if not sel or sel[0] >= len(self._day_runs):
+            return None
+        return self._day_runs[sel[0]]
+
+    def _selected_day(self):
+        sel = self.date_list.curselection()
+        return self._dates[sel[0]] if sel and sel[0] < len(self._dates) else None
+
+    def _reload(self, keep_selection=False):
+        prev_day = self._selected_day() if keep_selection else None
+        prev_run = self._selected_run() if keep_selection else None
+        runs = load_runs_cached()
+        self._cache_key = _runs_cache["key"]
+        self._all_runs = list(runs)
+        self._grouped = runs_by_date(self._all_runs)
+        self._dates = sorted(self._grouped, reverse=True)
+
+        self.date_list.delete(0, "end")
+        if not self._dates:
+            self._day_runs = []
+            self.run_list.delete(0, "end")
+            self._set_tags(None)
+            self._render()
+            return
+        for day in self._dates:
+            day_runs = self._grouped[day]
+            flag = " ?" if any(not is_tagged(r) for r in day_runs) else ""
+            self.date_list.insert("end", f"{day}  ({len(day_runs)}){flag}")
+
+        today = datetime.now().strftime("%Y-%m-%d")
+        target = prev_day if prev_day in self._dates else (today if today in self._dates else self._dates[0])
+        idx = self._dates.index(target)
+        self.date_list.selection_set(idx)
+        self.date_list.see(idx)
+        stats_mode = self._stats_mode
+        self._show_date(prefer_run_id=prev_run.get("id") if prev_run else None)
+        if stats_mode and not self._stats_mode:  # a background reload shouldn't leave the stats view
+            self._toggle_stats()
+
+    def _show_date(self, prefer_run_id=None):
+        day = self._selected_day()
+        if day is None:
+            return
+        self._day_runs = list(self._grouped.get(day, []))
+        self.run_list.delete(0, "end")
+        for run in self._day_runs:
+            self.run_list.insert("end", run_summary_line(run))
+        if not self._day_runs:
+            self._set_tags(None)
+            self._render()
+            return
+        idx = next((i for i, r in enumerate(self._day_runs) if r.get("id") == prefer_run_id), None)
+        if idx is None:
+            idx = next((i for i, r in enumerate(self._day_runs) if not is_tagged(r)), 0)
+        self._select_run(idx)
+
+    def _select_run(self, idx):
+        self.run_list.selection_clear(0, "end")
+        self.run_list.selection_set(idx)
+        self.run_list.see(idx)
+        self._show_run()
+
+    def _show_run(self):
+        self._stats_mode = False
+        self.stats_btn.configure(text="Tier/Weather Stats")
+        self._set_tags(self._selected_run())
+        self._render()
+
+    def _toggle_stats(self):
+        self._stats_mode = not self._stats_mode
+        self.stats_btn.configure(text="Back to Run" if self._stats_mode else "Tier/Weather Stats")
+        self._render()
+
+    def _set_tags(self, run):
+        self._loading = True
+        try:
+            if run is None:
+                self.weather_box.set("")
+                self.tier_box.set("")
+                self.weather_box.configure(state="disabled")
+                self.tier_box.configure(state="disabled")
+                return
+            self.weather_box.configure(state="readonly")
+            self.tier_box.configure(state="readonly")
+            self.weather_box.set(run.get("weather") or "")
+            self.tier_box.set(run.get("tier") or "")
+        finally:
+            self._loading = False
+
+    def _save_tags(self):
+        if self._loading:
+            return
+        run = self._selected_run()
+        if not run:
+            return
+        updated = update_run_tags(run["id"], weather=self.weather_box.get(), tier=self.tier_box.get())
+        if not updated:
+            return
+        self._reload(keep_selection=True)
+        if not is_tagged(updated):
+            return
+        # Both set: move on to the next untagged run of this day (wrapping around).
+        idx = next((i for i, r in enumerate(self._day_runs) if r.get("id") == updated["id"]), 0)
+        n = len(self._day_runs)
+        for step in range(1, n):
+            j = (idx + step) % n
+            if not is_tagged(self._day_runs[j]):
+                self._select_run(j)
+                return
+
+    # ---------------------------------------------------------------- rendering
+
+    def _render(self):
+        if self._stats_mode:
+            parts = self._stats_parts()
+        elif not self._dates:
+            parts = [("No saved runs yet.\n\nA run is saved when the third room locks.", "muted")]
+        else:
+            parts = self._day_summary_parts()
+            run = self._selected_run()
+            if run:
+                parts += self._run_parts(run)
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        for text, tag in parts:
+            self.text.insert("end", text, tag)
+        self.text.configure(state="disabled")
+
+    def _day_summary_parts(self):
+        day = self._selected_day()
+        if not day:
+            return []
+        s = day_summary(self._day_runs)
+        untagged = f"   ({s['untagged']} untagged)" if s["untagged"] else ""
+        return [
+            (f"DAY {day}  —  {s['count']} run{'s' if s['count'] != 1 else ''}{untagged}\n", "title"),
+            (
+                f"   Avg run {fmt_duration(s['avg_sec'])}   Fastest {fmt_duration(s['fastest_sec'])}   "
+                f"Slowest {fmt_duration(s['slowest_sec'])}   Combat total {fmt_duration(s['combat_sec'])}\n",
+                "stat",
+            ),
+            (f"   Damage {s['dmg']:,.0f}   Avg fleet DPS {s['dps']:,.0f}\n", "stat"),
+            ("──────────────────────────────────────────────────────────────\n\n", "muted"),
+        ]
+
+    @staticmethod
+    def _char_lines(by_char, total, indent):
+        lines = []
+        for char, dmg in sorted(by_char.items(), key=lambda kv: kv[1], reverse=True):
+            share = (dmg / total * 100) if total > 0 else 0.0
+            lines.append((f"{indent}{char:<24} {dmg:>12,.0f}  {share:5.1f}%\n", "char"))
+        return lines
+
+    def _run_parts(self, run):
+        t = run_totals(run)
+        tag = run_tag_label(run) or "weather/tier not set"
+        elapsed = f"   Run time {fmt_duration(t['elapsed_sec'])}" if t["elapsed_sec"] is not None else ""
+        parts = [
+            (f"RUN {run.get('ended_at', '')}   {tag}\n", "title"),
+            (
+                f"   Damage {t['dmg']:,.0f}   Combat {fmt_duration(t['combat_sec'])}{elapsed}   "
+                f"Fleet DPS {t['dps']:,.0f}\n",
+                "stat",
+            ),
+        ]
+        if t["dmg_by_char"]:
+            parts.append(("   Damage by character:\n", "muted"))
+            parts += self._char_lines(t["dmg_by_char"], t["dmg"], "     ")
+        parts.append(("\n", "muted"))
+
+        for room in run.get("rooms") or []:
+            dur = float(room.get("duration_sec", 0.0))
+            dmg = float(room.get("total_enemy_dmg", 0.0))
+            ff = float(room.get("friendly_fire_dmg", 0.0))
+            parts.append((f"■ ROOM {room.get('room_num', '?')}  [CLEARED in {dur:.1f}s]\n", "room_hdr"))
+            parts.append((
+                f"   Damage to Clear: {dmg:,.0f}   |   Fleet DPS: {dmg / max(1.0, dur):,.1f}\n",
+                "stat",
+            ))
+            if ff > 0:
+                parts.append((f"   Friendly Vorton Splash: {ff:,.0f}\n", "ff"))
+            parts += self._char_lines(room.get("dmg_by_char") or {}, dmg, "   ")
+            for enemy in room.get("enemies") or []:
+                parts.append((
+                    f"     • {enemy.get('count', 1)}x {enemy.get('name', ''):<26} ({float(enemy.get('dmg', 0)):,.0f} dmg)\n",
+                    "enemy",
+                ))
+            parts.append(("\n", "muted"))
+        return parts
+
+    def _stats_parts(self):
+        rows = tier_weather_stats(self._all_runs if self._dates else [])
+        if not rows:
+            return [("No saved runs yet.", "muted")]
+        parts = [
+            ("ALL DAYS — BY TIER / WEATHER\n\n", "title"),
+            (f"   {'Filament':<18} {'Runs':>5} {'Avg time':>10} {'Best':>10} {'Fleet DPS':>11}\n", "muted"),
+        ]
+        for row in rows:
+            parts.append((
+                f"   {row['label']:<18} {row['count']:>5} {fmt_duration(row['avg_sec']):>10} "
+                f"{fmt_duration(row['best_sec']):>10} {row['dps']:>11,.0f}\n",
+                "muted" if row["label"] == "Untagged" else "stat",
+            ))
+        parts.append(("\nTimes are combat time across the 3 rooms.\n", "muted"))
+        return parts

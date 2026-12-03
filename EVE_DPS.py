@@ -12,6 +12,7 @@ import wave
 import tempfile
 from datetime import datetime
 from collections import deque
+from abyssal_tracker import PilotCombatMonitor, GLOBAL_ROOM_TRACKER, RoomTrackerWindow, ENEMY_MISS_RE, YOU_MISS_RE, INCOMING_ATTACKER_RE
 
 try:
     import win32gui
@@ -675,6 +676,7 @@ class DPSEngine:
         self._inc_hits_mono: deque = deque()
         # 마지막 incoming 히트 시각 (monotonic)
         self._last_inc_mono: float = 0.0
+        self.combat_monitor = PilotCombatMonitor(char_name)
 
     def start(self):
         if self._thread and self._thread.is_alive(): return
@@ -817,15 +819,32 @@ class DPSEngine:
             if m:
                 ts = parse_ts(m.group(1))
                 if ts:
-                    try: events.append((ts, "out", int(m.group(2)), extract_target(flat)))
+                    try:
+                        dmg_val = int(m.group(2))
+                        events.append((ts, "out", dmg_val, extract_target(flat)))
+                        self.combat_monitor.record_outgoing_hit(ts, dmg_val, flat)
+                        GLOBAL_ROOM_TRACKER.record_outgoing(self.char_name, ts, dmg_val, flat)
                     except Exception: pass
                 continue
             m = INCOMING_RE.search(flat)
             if m:
                 ts = parse_ts(m.group(1))
                 if ts:
-                    try: events.append((ts, "in", int(m.group(2)), ""))
+                    try:
+                        dmg_val = int(m.group(2))
+                        events.append((ts, "in", dmg_val, ""))
+                        self.combat_monitor.record_incoming_hit(dmg_val)
+                        m_att = INCOMING_ATTACKER_RE.search(flat)
+                        if m_att:
+                            GLOBAL_ROOM_TRACKER.record_enemy_presence(self.char_name, ts, m_att.group(1))
                     except Exception: pass
+                continue
+            if YOU_MISS_RE.search(flat):
+                self.combat_monitor.record_outgoing_miss()
+            m_emiss = ENEMY_MISS_RE.search(flat)
+            if m_emiss:
+                ts_miss = parse_ts(flat[1:22])
+                GLOBAL_ROOM_TRACKER.record_enemy_presence(self.char_name, ts_miss, m_emiss.group(1))
         events.sort(key=lambda x: (x[0], 0 if x[1] == "out" else 1))
         mono_now = time.monotonic()
         with self._lock:
@@ -889,6 +908,7 @@ class DPSEngine:
         sliding_inc_dps = self._sliding_inc_dps()
 
         return {
+            "live_metrics":   self.combat_monitor.get_live_metrics(),
             "dps":            recent_dps,
             "tdps":           (total_damage / total_secs) if total_secs > 0 else 0.0,
             "tdam":           total_damage,
@@ -1779,18 +1799,23 @@ class EVEUnifiedWindow(tk.Toplevel):
             hover = (char == self.hover_char)
             row_fill = "#15304a" if hover else C_BG
             self.cv.create_rectangle(6, y1, self._cur_w-6, y2, outline=C_BORDER, width=0.6, fill=row_fill)
-            if max_bar > 0:
-                ratio = bar_values[char]/max_bar; bar_w = int((self._cur_w-12)*ratio)
-                bar_col = "#1a3a5a" if in_combat_any else "#1a3520"
-                self.cv.create_rectangle(6, y1, 6+bar_w, y2, fill=bar_col, outline="", stipple="gray50")
-            status   = statuses[char]
-            cur_fill = C_DPS_ON if (status["in_combat"] and status["dps"]>0) else (C_DPS_OFF if status["dps"]>0 else C_IDLE)
-            display  = self.app.display_name(char)
+            status      = statuses[char]
+            lm          = status.get("live_metrics", {})
+            alpha_ratio = min(1.0, lm.get("alpha_ratio", 0.0))
+            if alpha_ratio > 0:
+                bar_w = int((self._cur_w - 12) * alpha_ratio)
+                self.cv.create_rectangle(6, y1, 6 + bar_w, y2, fill="#1a4a6e", outline="", stipple="gray50")
+            is_firing   = lm.get("is_firing", False)
+            cur_fill    = C_DPS_ON if is_firing else C_IDLE
+            alpha_pct   = f"{int(round(alpha_ratio * 100))}%"
+            arcs_tag    = lm.get("vorton_arcs", "")
+            alpha_label = f"{alpha_pct}({arcs_tag})" if (arcs_tag and is_firing) else alpha_pct
+            display     = self.app.display_name(char)
             icon_reserve = (42 if is_manual else 22) if hover else 1
-            max_name_w = (cols["name_r"]-cols["name_l"])-icon_reserve
-            fitted = fit_text_binary(display, max_name_w, lambda s: self._measure_text(s, self.font_name))
+            max_name_w  = (cols["name_r"]-cols["name_l"])-icon_reserve
+            fitted      = fit_text_binary(display, max_name_w, lambda s: self._measure_text(s, self.font_name))
             self.cv.create_text(cols["name_l"],     yc, anchor="w", text=fitted,                  fill=C_TEXT,   font=self.font_name)
-            self.cv.create_text(cols["dps_r"]  - 4, yc, anchor="e", text=fmt_num(status["dps"]),  fill=cur_fill, font=self.font_num_b)
+            self.cv.create_text(cols["dps_r"]  - 4, yc, anchor="e", text=alpha_label,             fill=cur_fill, font=self.font_num_b)
             self.cv.create_text(cols["tdps_r"] - 4, yc, anchor="e", text=fmt_num(status["tdps"]), fill=C_TEXT,   font=self.font_num)
             self.cv.create_text(cols["tdam_r"] - 4, yc, anchor="e", text=fmt_int(status["tdam"]), fill=C_TEXT,   font=self.font_num)
             edit_box = hide_box = drag_box = None
@@ -1851,30 +1876,35 @@ class EVEUnifiedWindow(tk.Toplevel):
                 status = statuses[char]
 
                 # 경보 체크: 30초 DPS + 마지막 피격 시각 전달
-                alarm_mgr.check(char, status["inc_dps_30s"], status["last_inc_mono"])
-                alarming = visual_alarm and alarm_mgr.is_alarming(char)
-                blink_on = alarm_mgr.blink_state(char)
+                lm = status.get("live_metrics", {})
+                live_inc = lm.get("live_inc_dps", status["inc_dps_30s"])
+                tank_overloaded = lm.get("tank_overloaded", False)
 
-                if alarming and blink_on: row_bg="#3a0a0a"; txt_fill="#ffffff"
+                alarm_mgr.check(char, live_inc, status["last_inc_mono"])
+                alarming = tank_overloaded or (visual_alarm and alarm_mgr.is_alarming(char))
+                blink_on = True if tank_overloaded else alarm_mgr.blink_state(char)
+
+                if alarming and blink_on: row_bg="#4a0808"; txt_fill="#ffffff"
                 elif alarming:            row_bg="#3a0a0a"; txt_fill="#ff4040"
                 else:                     row_bg="#130a0a"; txt_fill=C_INC
 
                 self.cv.create_rectangle(6, ry1, self._cur_w-6, ry2,
-                                         outline="#2a1010", width=0.6, fill=row_bg)
+                                         outline="#ff3030" if tank_overloaded else "#2a1010",
+                                         width=1.2 if tank_overloaded else 0.6, fill=row_bg)
 
-                # Inc DPS(30s) 바
-                inc_max = max((statuses[c]["inc_dps_30s"] for c in chars), default=0.0)
-                if inc_max > 0:
-                    ratio = status["inc_dps_30s"]/inc_max
-                    inc_bar_w = int((self._cur_w-12)*ratio)
-                    self.cv.create_rectangle(6, ry1, 6+inc_bar_w, ry2,
-                                             fill="#3a0a0a", outline="", stipple="gray50")
+                tank_ratio = min(1.0, lm.get("tank_ratio", 0.0))
+                if tank_ratio > 0:
+                    inc_bar_w = int((self._cur_w - 12) * tank_ratio)
+                    bar_col = "#990000" if tank_overloaded else "#3a2510"
+                    self.cv.create_rectangle(6, ry1, 6 + inc_bar_w, ry2,
+                                             fill=bar_col, outline="", stipple="gray50")
 
                 display    = self.app.display_name(char)
                 max_name_w = cols["name_r"]-cols["name_l"]-1
                 fitted     = fit_text_binary(display, max_name_w, lambda s: self._measure_text(s, self.font_name))
-                self.cv.create_text(cols["name_l"],  ryc, anchor="w", text=fitted,                        fill="#c08080", font=self.font_name)
-                self.cv.create_text(inc_col1_r - 4,  ryc, anchor="e", text=fmt_num(status["inc_dps_30s"]),fill=txt_fill,  font=self.font_num_b)
+                inc_label  = f"!{fmt_num(live_inc)}" if tank_overloaded else fmt_num(live_inc)
+                self.cv.create_text(cols["name_l"],  ryc, anchor="w", text=fitted,                        fill="#ff8080" if tank_overloaded else "#c08080", font=self.font_name)
+                self.cv.create_text(inc_col1_r - 4,  ryc, anchor="e", text=inc_label,                     fill=txt_fill,  font=self.font_num_b)
                 self.cv.create_text(inc_col2_r - 4,  ryc, anchor="e", text=fmt_num(status["inc_dps"]),    fill=C_INC,    font=self.font_num)
                 self.cv.create_text(inc_col3_r - 4,  ryc, anchor="e", text=fmt_int(status["inc_tdam"]),   fill=C_INC,    font=self.font_num)
 
@@ -1886,6 +1916,9 @@ class EVEUnifiedWindow(tk.Toplevel):
         self.header_click_boxes["inc_toggle"] = (btn_x, btn_y, btn_x+btn_w, btn_y+btn_h)
 
     def _update_loop(self):
+        # Lock idle abyssal rooms (and save finished runs) even when the Room Tracker window is closed.
+        try: GLOBAL_ROOM_TRACKER.check_idle()
+        except Exception: pass
         if not self.app.pause_updates: self.render_all(force_layout=False)
         self.after(UI_UPDATE_MS, self._update_loop)
 
@@ -1893,12 +1926,19 @@ class EVEUnifiedWindow(tk.Toplevel):
         menu = tk.Menu(self, tearoff=0, bg="#0f1923", fg="#90caf9",
                        activebackground="#1e3a5f", activeforeground="#fff",
                        font=("Consolas",9), bd=0, relief="flat")
-        menu.add_command(label="Graph",    command=self.app.open_graph)
-        menu.add_command(label="Minimize", command=self.app.minimize_all)
-        menu.add_command(label="Reset",    command=self.app.reset_everything)
+        menu.add_command(label="Room Tracker", command=self._open_room_tracker)
+        menu.add_command(label="Graph",        command=self.app.open_graph)
+        menu.add_command(label="Minimize",     command=self.app.minimize_all)
+        menu.add_command(label="Reset",        command=lambda: (GLOBAL_ROOM_TRACKER.reset(), self.app.reset_everything()))
         menu.add_separator()
         menu.add_command(label="Exit",     command=self.app.quit_all)
         menu.tk_popup(e.x_root, e.y_root)
+
+    def _open_room_tracker(self):
+        if getattr(self, "_room_win", None) and self._room_win.winfo_exists():
+            self._room_win.lift()
+            return
+        self._room_win = RoomTrackerWindow(self)
 
     def _hit_test_header(self, x, y):
         for key, box in self.header_click_boxes.items():
@@ -2279,6 +2319,9 @@ class App(tk.Tk):
             try: self.graph_win.destroy()
             except Exception: pass
         self._archive_current_engines()
+        # Keep the in-progress abyssal room so the run can continue after a restart.
+        try: GLOBAL_ROOM_TRACKER.finalize_room()
+        except Exception: pass
         self.alarm_mgr.stop_all()
         for eng in list(self.engines.values()):
             try: eng.stop()
