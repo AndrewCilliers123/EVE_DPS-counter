@@ -3,6 +3,7 @@ from tkinter import messagebox, ttk, filedialog
 import json
 import os
 import re
+import sys
 import time
 import threading
 import glob
@@ -2337,4 +2338,12 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    if win32gui is None:
+        # Without pywin32 no EVE windows (characters) can be detected at all.
+        messagebox.showwarning(
+            "EVE DPS",
+            "pywin32 is not installed for this Python, so EVE characters can't be detected.\n\n"
+            f"Python used: {sys.executable}\n\n"
+            "Start EVE DPS with 'Launch EVE DPS.bat' (or 'py EVE_DPS.py'), "
+            "or install it with: python -m pip install pywin32")
     App().mainloop()
