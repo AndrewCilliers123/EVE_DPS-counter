@@ -601,8 +601,10 @@ class PanelWindow(tk.Toplevel):
 
     def _saved_geometry(self, default_size, master):
         geo = _read_json(UI_FILE, {}).get(self._ui_key())
-        if isinstance(geo, str) and geo:
-            return geo
+        m = re.match(r"^(\d+)x(\d+)([+-]-?\d+[+-]-?\d+)$", geo) if isinstance(geo, str) else None
+        if m:  # never restore smaller than the current minimum size
+            w, h = max(int(m.group(1)), self._min_w), max(int(m.group(2)), self._min_h)
+            return f"{w}x{h}{m.group(3)}"
         w, h = default_size
         try:
             top = master.winfo_toplevel()
@@ -680,7 +682,7 @@ class RoomTrackerWindow(PanelWindow):
     """Floating dark-themed window displaying per-room damage, clear times, and enemy counts."""
 
     def __init__(self, master):
-        super().__init__(master, "Abyssal Room Tracker", (620, 420), (520, 280))
+        super().__init__(master, "Abyssal Room Tracker", (620, 560), (520, 400))
         top_bar = self.bar
 
         tk.Button(
@@ -701,7 +703,9 @@ class RoomTrackerWindow(PanelWindow):
             font=("Consolas", 8, "bold"), relief="flat", padx=8, pady=2, cursor="hand2"
         ).pack(side="right")
 
-        # Scrollable text display
+        self._build_today_section()
+
+        # Scrollable text display (live rooms of the current run)
         body_frame = tk.Frame(self.body, bg=PANEL_BG, padx=4, pady=2)
         body_frame.pack(fill="both", expand=True)
 
@@ -726,6 +730,124 @@ class RoomTrackerWindow(PanelWindow):
         self.text.tag_configure("notice", foreground="#80cbc4", font=("Consolas", 9, "bold"))
 
         self._refresh_loop()
+
+    # ---------------------------------------------------------------- today's runs
+
+    def _build_today_section(self):
+        """'Today's runs' list pinned to the bottom: pick a run, set weather and tier."""
+        self._today_runs = []
+        self._today_key = None
+        self._today_loading = False
+
+        sec = tk.Frame(self.body, bg=PANEL_BG, padx=4, pady=4)
+        sec.pack(side="bottom", fill="x")
+        tk.Frame(sec, bg=PANEL_BORDER, height=1).pack(fill="x", pady=(0, 6))
+
+        hdr = tk.Frame(sec, bg=PANEL_BG)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="TODAY'S RUNS", bg=PANEL_BG, fg="#90caf9",
+                 font=("Consolas", 9, "bold")).pack(side="left")
+        tk.Label(hdr, text="   (? = weather/tier not set)", bg=PANEL_BG, fg="#607d8b",
+                 font=("Consolas", 8)).pack(side="left")
+        self.today_count = tk.Label(hdr, text="", bg=PANEL_BG, fg="#80cbc4", font=("Consolas", 8, "bold"))
+        self.today_count.pack(side="right")
+
+        lst = tk.Frame(sec, bg=PANEL_BG)
+        lst.pack(fill="x", pady=(4, 4))
+        self.today_list = tk.Listbox(
+            lst, height=5, bg="#101820", fg="#cfd8dc",
+            selectbackground="#1e3a5f", selectforeground="#ffffff",
+            activestyle="none", relief="flat", highlightthickness=0,
+            font=("Consolas", 9), exportselection=False,
+        )
+        sb = tk.Scrollbar(lst, command=self.today_list.yview)
+        self.today_list.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.today_list.pack(side="left", fill="x", expand=True)
+        self.today_list.bind("<<ListboxSelect>>", lambda _e: self._today_selected())
+
+        tags = tk.Frame(sec, bg=PANEL_BG)
+        tags.pack(fill="x")
+        tk.Label(tags, text="Weather", bg=PANEL_BG, fg="#90caf9", font=("Consolas", 9)).pack(side="left")
+        self.today_weather = DarkDropdown(tags, [""] + WEATHERS, 11, self._today_save)
+        self.today_weather.pack(side="left", padx=(6, 16))
+        tk.Label(tags, text="Tier", bg=PANEL_BG, fg="#90caf9", font=("Consolas", 9)).pack(side="left")
+        self.today_tier = DarkDropdown(tags, [""] + TIERS, 3, self._today_save)
+        self.today_tier.pack(side="left", padx=(6, 12))
+        tk.Label(tags, text="Saved on select.", bg=PANEL_BG, fg="#607d8b",
+                 font=("Consolas", 8)).pack(side="left")
+        self._today_set_tags(None)
+
+    def _today_selected_run(self):
+        sel = self.today_list.curselection()
+        if not sel or sel[0] >= len(self._today_runs):
+            return None
+        return self._today_runs[sel[0]]
+
+    def _today_refresh(self, force=False, prefer_id=None):
+        """Rebuild the list when the saved runs (or the date) change."""
+        runs = load_runs_cached()
+        today = datetime.now().strftime("%Y-%m-%d")
+        key = (_runs_cache["key"], today)
+        if key == self._today_key and not force:
+            return
+        self._today_key = key
+        prev = self._today_selected_run()
+        prefer_id = prefer_id or (prev.get("id") if prev else None)
+
+        self._today_runs = list(runs_by_date(runs).get(today, []))
+        untagged = sum(1 for r in self._today_runs if not is_tagged(r))
+        n = len(self._today_runs)
+        self.today_count.configure(
+            text=f"{n} run{'s' if n != 1 else ''}" + (f", {untagged} untagged" if untagged else ""))
+
+        self.today_list.delete(0, "end")
+        if not self._today_runs:
+            self.today_list.insert("end", "  No runs finished today yet. A run is added when room 3 locks.")
+            self.today_list.itemconfigure(0, fg="#607d8b", selectbackground="#101820")
+            self._today_set_tags(None)
+            return
+        for run in self._today_runs:
+            self.today_list.insert("end", run_summary_line(run))
+        idx = next((i for i, r in enumerate(self._today_runs) if r.get("id") == prefer_id), None)
+        if idx is None:  # nothing chosen yet: start on the newest untagged run
+            idx = next((i for i, r in enumerate(self._today_runs) if not is_tagged(r)), 0)
+        self._today_select(idx)
+
+    def _today_select(self, idx):
+        self.today_list.selection_clear(0, "end")
+        self.today_list.selection_set(idx)
+        self.today_list.see(idx)
+        self._today_selected()
+
+    def _today_selected(self):
+        self._today_set_tags(self._today_selected_run())
+
+    def _today_set_tags(self, run):
+        state = "normal" if run else "disabled"
+        self.today_weather.configure(state=state)
+        self.today_tier.configure(state=state)
+        self.today_weather.set((run or {}).get("weather") or "")
+        self.today_tier.set((run or {}).get("tier") or "")
+
+    def _today_save(self):
+        run = self._today_selected_run()
+        if not run:
+            return
+        updated = update_run_tags(run["id"], weather=self.today_weather.get(), tier=self.today_tier.get())
+        if not updated:
+            return
+        self._today_refresh(force=True, prefer_id=updated["id"])
+        if not is_tagged(updated):
+            return
+        # Both set: jump to the next run still missing weather/tier (wrapping around).
+        idx = next((i for i, r in enumerate(self._today_runs) if r.get("id") == updated["id"]), 0)
+        n = len(self._today_runs)
+        for step in range(1, n):
+            j = (idx + step) % n
+            if not is_tagged(self._today_runs[j]):
+                self._today_select(j)
+                return
 
     def _open_history(self):
         if getattr(self, "_history_win", None) and self._history_win.winfo_exists():
@@ -779,21 +901,13 @@ class RoomTrackerWindow(PanelWindow):
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
 
-        untagged = untagged_today(load_runs_cached())
-        if untagged:
-            self.text.insert(
-                "end",
-                f"{untagged} untagged run{'s' if untagged != 1 else ''} today. Click History to set weather and tier.\n\n",
-                "notice",
-            )
-
         if not (rooms or active):
             self.text.insert(
                 "end",
                 "Waiting for combat...\n\n"
                 "• Engage rats in Room 1 to start tracking automatically.\n"
                 f"• Each room locks {GLOBAL_ROOM_TRACKER.ROOM_IDLE_TIMEOUT:.0f}s after the last rat dies (or click 'Lock Room').\n"
-                "• A run is saved to History when room 3 locks.\n"
+                "• A run is saved to Today's runs (below) when room 3 locks.\n"
                 "• Enemy counts use Vorton multi-arcs + simultaneous enemy volleys.",
                 "muted"
             )
@@ -818,6 +932,7 @@ class RoomTrackerWindow(PanelWindow):
     def _refresh_loop(self):
         if self.winfo_exists():
             self.refresh_view()
+            self._today_refresh()
             self.after(500, self._refresh_loop)
 
 
