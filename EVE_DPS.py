@@ -13,7 +13,7 @@ import wave
 import tempfile
 from datetime import datetime
 from collections import deque
-from abyssal_tracker import PilotCombatMonitor, GLOBAL_ROOM_TRACKER, RoomTrackerWindow, ENEMY_MISS_RE, YOU_MISS_RE, INCOMING_ATTACKER_RE
+from abyssal_tracker import PilotCombatMonitor, GLOBAL_ROOM_TRACKER, RoomTrackerWindow, ENEMY_MISS_RE, YOU_MISS_RE, INCOMING_ATTACKER_RE, UNDOCK_RE
 
 try:
     import win32gui
@@ -839,6 +839,9 @@ class DPSEngine:
                         if m_att:
                             GLOBAL_ROOM_TRACKER.record_enemy_presence(self.char_name, ts, m_att.group(1))
                     except Exception: pass
+                continue
+            if UNDOCK_RE.search(flat):
+                GLOBAL_ROOM_TRACKER.record_undock()
                 continue
             if YOU_MISS_RE.search(flat):
                 self.combat_monitor.record_outgoing_miss()

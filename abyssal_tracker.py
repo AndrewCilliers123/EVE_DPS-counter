@@ -43,6 +43,8 @@ FRIENDLY_PILOTS = set(SHIP_PROFILES.keys())
 ENEMY_MISS_RE = re.compile(r"\(combat\)\s+(.+?)\s+misses you completely", re.IGNORECASE)
 YOU_MISS_RE = re.compile(r"\(combat\)\s+Your\s+.+?\s+misses\s+(.+?)\s+completely", re.IGNORECASE)
 FULL_TARGET_RE = re.compile(r"<font size=10>to</font>\s*<b>(?:<color=[^>]+>)?([^<]+)</b>", re.IGNORECASE)
+# "(None) Undocking from <station> to <system> solar system." marks the start of a new run cycle.
+UNDOCK_RE = re.compile(r"\(None\)\s*Undocking from", re.IGNORECASE)
 INCOMING_ATTACKER_RE = re.compile(r"\(combat\)\s*<color=[^>]+><b>\d+</b>\s*<color=[^>]+><font size=10>from</font>\s*<b>(?:<color=[^>]+>)?([^<]+)</b>", re.IGNORECASE)
 
 DATA_DIR = os.path.join(os.path.expanduser("~"), ".eve_multi_tools")
@@ -104,17 +106,13 @@ def load_live_rooms(path=None):
     return [r for r in rooms if isinstance(r, dict)]
 
 
-def save_live_rooms(rooms, path=None):
-    _write_json(path or LIVE_FILE, {"rooms": rooms})
+def load_live_undock(path=None):
+    data = _read_json(path or LIVE_FILE, {})
+    return str(data.get("undock_at") or ""), bool(data.get("undock_used", False))
 
 
-def clear_live_rooms(path=None):
-    path = path or LIVE_FILE
-    try:
-        if os.path.exists(path):
-            os.remove(path)
-    except Exception:
-        pass
+def save_live_state(rooms, undock_at="", undock_used=False, path=None):
+    _write_json(path or LIVE_FILE, {"rooms": rooms, "undock_at": undock_at, "undock_used": undock_used})
 
 
 def snapshot_room(room: dict) -> dict:
@@ -233,6 +231,25 @@ def run_totals(run) -> dict:
         "dps": dmg / combat_sec if combat_sec > 0 else 0.0,
         "dmg_by_char": by_char,
     }
+
+
+CYCLE_MAX_SEC = 45 * 60  # longer gaps between undocks count as a break, not a run cycle
+
+
+def cycle_stats(runs) -> dict:
+    """Run cycle = undock to next undock (fight + loot + dock + restock). Breaks are left out."""
+    undocks = sorted(t for t in (_parse_wall(r.get("undock_at")) for r in runs) if t)
+    cycles = [(b - a).total_seconds() for a, b in zip(undocks, undocks[1:])]
+    cycles = [c for c in cycles if 0 < c <= CYCLE_MAX_SEC]
+    avg = sum(cycles) / len(cycles) if cycles else 0.0
+    return {"cycles": len(cycles), "avg_cycle_sec": avg, "runs_per_hour": 3600.0 / avg if avg else 0.0}
+
+
+def cycle_label(runs) -> str:
+    c = cycle_stats(runs)
+    if not c["cycles"]:
+        return ""
+    return f"{c['runs_per_hour']:.1f} runs/h (avg cycle {fmt_duration(c['avg_cycle_sec'])})"
 
 
 def day_summary(runs) -> dict:
@@ -398,6 +415,8 @@ class AbyssalRoomTracker:
         self._lock = threading.RLock()
         self.rooms = load_live_rooms()  # Finalized rooms of the unfinished run
         self.active_room = None         # Currently active room dict
+        # Last undock (wall clock) and whether a saved run already claimed it
+        self.undock_at, self.undock_used = load_live_undock()
         if len(self.rooms) >= 3:
             self._commit_run()
 
@@ -449,15 +468,35 @@ class AbyssalRoomTracker:
         if len(self.rooms) >= 3:
             self._commit_run()
         else:
-            save_live_rooms(self.rooms)
+            self._save_live()
+
+    def _save_live(self):
+        save_live_state(self.rooms, self.undock_at, self.undock_used)
 
     def _commit_run(self):
         if len(self.rooms) < 3:
             return
-        append_run(build_run(self.rooms))
+        run = build_run(self.rooms)
+        if self.undock_at and not self.undock_used:
+            run["undock_at"] = self.undock_at
+            self.undock_used = True
+        append_run(run)
         self.rooms = []
         self.active_room = None
-        clear_live_rooms()
+        self._save_live()
+
+    UNDOCK_MERGE_SEC = 120.0  # several characters undocking together, or undock-dock-undock, count once
+
+    def record_undock(self):
+        """Called when any character's log shows an undock: a new run cycle starts."""
+        now = datetime.now()
+        with self._lock:
+            last = _parse_wall(self.undock_at)
+            if last and not self.undock_used and (now - last).total_seconds() < self.UNDOCK_MERGE_SEC:
+                return
+            self.undock_at = now.strftime(WALL_FMT)
+            self.undock_used = False
+            self._save_live()
 
     def record_outgoing(self, char_name: str, eve_ts, dmg: float, raw_line: str):
         m = FULL_TARGET_RE.search(raw_line)
@@ -511,7 +550,7 @@ class AbyssalRoomTracker:
         with self._lock:
             self.rooms = []
             self.active_room = None
-            clear_live_rooms()
+            self._save_live()
 
 
 # Shared singleton room tracker across all 3 pilots
@@ -798,8 +837,10 @@ class RoomTrackerWindow(PanelWindow):
         self._today_runs = list(runs_by_date(runs).get(today, []))
         untagged = sum(1 for r in self._today_runs if not is_tagged(r))
         n = len(self._today_runs)
+        rate = cycle_label(self._today_runs)
         self.today_count.configure(
-            text=f"{n} run{'s' if n != 1 else ''}" + (f", {untagged} untagged" if untagged else ""))
+            text=f"{n} run{'s' if n != 1 else ''}" + (f", {untagged} untagged" if untagged else "")
+            + (f"   {rate}" if rate else ""))
 
         self.today_list.delete(0, "end")
         if not self._today_runs:
@@ -1177,6 +1218,7 @@ class RunHistoryWindow(PanelWindow):
                 "stat",
             ),
             (f"   Damage {s['dmg']:,.0f}   Avg fleet DPS {s['dps']:,.0f}\n", "stat"),
+            *([(f"   {cycle_label(self._day_runs)}\n", "stat")] if cycle_label(self._day_runs) else []),
             ("──────────────────────────────────────────────────────────────\n\n", "muted"),
         ]
 
@@ -1192,6 +1234,9 @@ class RunHistoryWindow(PanelWindow):
         t = run_totals(run)
         tag = run_tag_label(run) or "weather/tier not set"
         elapsed = f"   Run time {fmt_duration(t['elapsed_sec'])}" if t["elapsed_sec"] is not None else ""
+        undock = str(run.get("undock_at") or "")[11:19]
+        if undock:
+            elapsed += f"   Undocked {undock}"
         parts = [
             (f"RUN {run.get('ended_at', '')}   {tag}\n", "title"),
             (
