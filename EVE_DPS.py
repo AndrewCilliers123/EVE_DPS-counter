@@ -13,6 +13,7 @@ import wave
 import tempfile
 from datetime import datetime
 from collections import deque
+import companion_apps
 from abyssal_tracker import PilotCombatMonitor, GLOBAL_ROOM_TRACKER, RoomTrackerWindow, ENEMY_MISS_RE, YOU_MISS_RE, INCOMING_ATTACKER_RE, UNDOCK_RE, CAP_EMPTY_RE
 
 try:
@@ -151,6 +152,8 @@ def default_config():
             "repeat":         False,
             "wav_path":       "",
         },
+        # Start EVE-O Preview (window previews) when EVE DPS opens
+        "eve_o_preview": {"enabled": False, "path": ""},
     }
 
 
@@ -169,6 +172,7 @@ def load_config():
                 if isinstance(loaded.get("sort_mode"), str):      cfg["sort_mode"] = loaded["sort_mode"]
                 if isinstance(loaded.get("manual_order"), list):  cfg["manual_order"] = [str(x) for x in loaded["manual_order"]]
                 if isinstance(loaded.get("alarm"), dict):         cfg["alarm"].update(loaded["alarm"])
+                if isinstance(loaded.get("eve_o_preview"), dict): cfg["eve_o_preview"].update(loaded["eve_o_preview"])
         except Exception:
             pass
     return cfg
@@ -1951,6 +1955,13 @@ class EVEUnifiedWindow(tk.Toplevel):
         menu.add_command(label="Minimize",     command=self.app.minimize_all)
         menu.add_command(label="Reset",        command=lambda: (GLOBAL_ROOM_TRACKER.reset(), self.app.reset_everything()))
         menu.add_separator()
+        eo = self.app.cfg["eve_o_preview"]
+        self._eo_var = tk.BooleanVar(self, value=bool(eo.get("enabled")))
+        menu.add_checkbutton(label="Start EVE-O Preview with EVE DPS", variable=self._eo_var,
+                             command=lambda: self.app.set_eve_o_enabled(self._eo_var.get()),
+                             selectcolor="#90caf9")
+        menu.add_command(label="Set EVE-O Preview location...", command=self.app.choose_eve_o_path)
+        menu.add_separator()
         menu.add_command(label="Exit",     command=self.app.quit_all)
         menu.tk_popup(e.x_root, e.y_root)
 
@@ -2132,6 +2143,35 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.quit_all)
         self._scan_running_windows()
         self._poll_suite_control()
+        self.after(1000, self.start_eve_o_preview)
+
+    # ── EVE-O Preview (companion program) ───────────────────────────────────
+    def start_eve_o_preview(self):
+        eo = self.cfg["eve_o_preview"]
+        if eo.get("enabled") and eo.get("path"):
+            companion_apps.start(eo["path"])  # does nothing if it's already running
+
+    def choose_eve_o_path(self):
+        eo = self.cfg["eve_o_preview"]
+        start_dir = os.path.dirname(eo.get("path") or "") or os.path.expanduser("~")
+        path = filedialog.askopenfilename(
+            parent=self.window, title="Find EVE-O Preview.exe", initialdir=start_dir,
+            filetypes=[("Programs", "*.exe"), ("All files", "*.*")])
+        if not path:
+            return
+        eo["path"] = os.path.normpath(path); eo["enabled"] = True
+        save_config(self.cfg)
+        self.start_eve_o_preview()
+
+    def set_eve_o_enabled(self, enabled):
+        eo = self.cfg["eve_o_preview"]
+        if enabled and not (eo.get("path") and os.path.isfile(eo["path"])):
+            self.choose_eve_o_path()  # need to know where it is first
+            return
+        eo["enabled"] = bool(enabled)
+        save_config(self.cfg)
+        if enabled:
+            self.start_eve_o_preview()
 
     def sorted_characters(self):
         visible = [c for c in self.detected_chars if c not in self.hidden_chars]
