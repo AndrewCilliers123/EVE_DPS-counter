@@ -4,7 +4,7 @@ import threading
 import time
 import uuid
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # ==============================================================================
 # 1. YOUR SHIP PROFILES (Edit these numbers to match your Pyfa fits!)
@@ -418,6 +418,8 @@ class AbyssalRoomTracker:
     """Groups fleet combat across all 3 characters into Rooms/Fights and estimates enemy counts."""
 
     ROOM_IDLE_TIMEOUT = 30.0  # Seconds of zero combat before locking in a room clear
+    RUN_MAX_SEC = 30 * 60     # A run older than this is over (the abyss itself lasts 20 min);
+                              # an unfinished one is dropped so a normal site can't linger as room 1
 
     def __init__(self):
         # Called from every character's log-reader thread and from the UI thread.
@@ -428,6 +430,30 @@ class AbyssalRoomTracker:
         self.undock_at, self.undock_used = load_live_undock()
         if len(self.rooms) >= 3:
             self._commit_run()
+        self._expire_stale_run()
+
+    def _run_started_at(self):
+        """Wall-clock start of the unfinished run (its first room), or None."""
+        first = self.rooms[0] if self.rooms else self.active_room
+        return _parse_wall(first.get("started_at")) if first else None
+
+    def _expire_stale_run(self):
+        """Drop an unfinished run once RUN_MAX_SEC has passed since its first room started."""
+        with self._lock:
+            start = self._run_started_at()
+            if not start:
+                return
+            deadline = start + timedelta(seconds=self.RUN_MAX_SEC)
+            if datetime.now() < deadline:
+                return
+            self.rooms = []
+            # A room that began after the deadline is the first room of a new run: keep it
+            a = self.active_room
+            if a and (_parse_wall(a.get("started_at")) or start) < deadline:
+                self.active_room = None
+            elif a:
+                a["room_num"] = 1
+            self._save_live()
 
     def _new_room(self, room_num: int):
         return {
@@ -456,6 +482,7 @@ class AbyssalRoomTracker:
             return rooms, active
 
     def _ensure_active_room(self):
+        self._expire_stale_run()
         now = time.monotonic()
         if self.active_room and (now - self.active_room["last_event_mono"]) > self.ROOM_IDLE_TIMEOUT:
             self.finalize_room()
@@ -552,6 +579,7 @@ class AbyssalRoomTracker:
 
     def check_idle(self):
         with self._lock:
+            self._expire_stale_run()
             if self.active_room and (time.monotonic() - self.active_room["last_event_mono"]) > self.ROOM_IDLE_TIMEOUT:
                 self.finalize_room()
 
