@@ -81,6 +81,7 @@ MAX_HISTORY_FILES = 300
 HISTORY_CURRENT_LABEL = "Current Session"
 
 # ── Incoming DPS 설정 ────────────────────────────────────────────────────────
+CDPS_WINDOW_SEC = 5.0         # C.DPS: rolling average over the last 5 seconds (hold and decay)
 INC_SLIDING_WINDOW_SEC = 30   # Inc.DPS(30s): 최근 30초 슬라이딩 윈도우
 INC_NO_HIT_EXPIRE_SEC  = 5    # 마지막 피격 후 5초 경과 시 경보 해제
 
@@ -665,6 +666,36 @@ class AlarmManager:
 
 
 # ── DPS Engine ────────────────────────────────────────────────────────────────
+def current_dps(volleys, since_last, window=CDPS_WINDOW_SEC):
+    """C.DPS: rolling average with hold and decay.
+
+    volleys    : [(t_seconds, damage), ...] oldest first; t is the EVE log time of each volley
+                 (all hits in the same log second summed), any zero point.
+    since_last : seconds that have passed since the newest volley.
+
+    Each volley's damage is spread over the time until the next volley, so steady fire gives a
+    steady number. After the newest volley the value is held for one normal cycle; if no new
+    hit arrives it then falls off to zero over `window` seconds.
+    """
+    if not volleys:
+        return 0.0
+    times = [t for t, _ in volleys]
+    gaps = [b - a for a, b in zip(times, times[1:]) if b > a]
+    recent = sorted(g for g in gaps[-6:] if g <= 15)
+    cycle = recent[len(recent) // 2] if recent else 1.0  # typical time between volleys
+    max_spread = cycle * 1.5 + 1.0                        # log times are whole seconds
+    now = times[-1] + max(0.0, since_last)
+    lo = now - window
+    total = 0.0
+    for i, (t, dmg) in enumerate(volleys):
+        span = min(times[i + 1] - t, max_spread) if i + 1 < len(volleys) else cycle
+        span = max(span, 1.0)
+        overlap = min(now, t + span) - max(lo, t)
+        if overlap > 0:
+            total += dmg * overlap / span
+    return total / window
+
+
 class DPSEngine:
     def __init__(self, char_name):
         self.char_name  = char_name
@@ -679,6 +710,8 @@ class DPSEngine:
 
         # incoming 히트 버퍼 (슬라이딩 윈도우용): deque of (monotonic_time, dmg)
         self._inc_hits_mono: deque = deque()
+        # Outgoing volleys for C.DPS: [eve_ts, damage, monotonic time it was read]
+        self._volleys: deque = deque()
         # 마지막 incoming 히트 시각 (monotonic)
         self._last_inc_mono: float = 0.0
         self.combat_monitor = PilotCombatMonitor(char_name)
@@ -696,6 +729,7 @@ class DPSEngine:
             self.current_battle = None
             self.battles        = []
             self._inc_hits_mono.clear()
+            self._volleys.clear()
             self._last_inc_mono = 0.0
         self.log_file = None; self.file_pos = 0
 
@@ -861,12 +895,30 @@ class DPSEngine:
         with self._lock:
             for ts, kind, dmg, target in events:
                 self._register_event(ts)
-                if   kind == "out": self._register_outgoing(ts, dmg, target)
+                if   kind == "out": self._register_outgoing(ts, dmg, target); self._record_volley(ts, dmg, mono_now)
                 elif kind == "in":  self._register_incoming(ts, dmg, mono_now)
                 if self.current_battle:
                     self.current_battle["last_event_ts"]  = ts
                     self.current_battle["last_event_mono"] = mono_now
             self._check_timeout()
+
+    def _record_volley(self, ts, dmg, mono_now):
+        """Group hits from the same log second into one volley (call with self._lock held)."""
+        if self._volleys and self._volleys[-1][0] == ts:
+            self._volleys[-1][1] += dmg
+        else:
+            self._volleys.append([ts, dmg, mono_now])
+        while self._volleys and (ts - self._volleys[0][0]).total_seconds() > 30:
+            self._volleys.popleft()
+
+    def _current_dps(self) -> float:
+        with self._lock:
+            vols = [tuple(v) for v in self._volleys]
+        if not vols:
+            return 0.0
+        t0 = vols[0][0]
+        series = [((ts - t0).total_seconds(), dmg) for ts, dmg, _ in vols]
+        return current_dps(series, time.monotonic() - vols[-1][2])
 
     def _sliding_inc_dps(self) -> float:
         """최근 INC_SLIDING_WINDOW_SEC 초 내 incoming 피해의 DPS 계산"""
@@ -922,6 +974,7 @@ class DPSEngine:
             "live_metrics":   self.combat_monitor.get_live_metrics(),
             "dps":            recent_dps,
             "tdps":           (total_damage / total_secs) if total_secs > 0 else 0.0,
+            "cdps":           self._current_dps(),
             "tdam":           total_damage,
             "in_combat":      in_combat,
             # ── Incoming 3종 ──
@@ -1793,7 +1846,7 @@ class EVEUnifiedWindow(tk.Toplevel):
         tdam_c = (cols["tdps_r"] + cols["tdam_r"]) / 2
         self.cv.create_text(cols["name_l"], header_y, anchor="w",      text="Name",  fill=C_HEADER, font=header_font)
         self.cv.create_text(dps_c,          header_y, anchor="center", text="DPS",   fill=C_HEADER, font=header_font)
-        self.cv.create_text(tdps_c,         header_y, anchor="center", text="T.DPS", fill=C_HEADER, font=header_font)
+        self.cv.create_text(tdps_c,         header_y, anchor="center", text="C.DPS", fill=C_HEADER, font=header_font)
         self.cv.create_text(tdam_c,         header_y, anchor="center", text="T.Dam", fill=C_HEADER, font=header_font)
 
         if not chars:
@@ -1840,7 +1893,7 @@ class EVEUnifiedWindow(tk.Toplevel):
             txt = row_text or C_TEXT
             self.cv.create_text(cols["name_l"],     yc, anchor="w", text=fitted,                  fill=txt,      font=self.font_name)
             self.cv.create_text(cols["dps_r"]  - 4, yc, anchor="e", text=alpha_label,             fill=row_text or cur_fill, font=self.font_num_b)
-            self.cv.create_text(cols["tdps_r"] - 4, yc, anchor="e", text=fmt_num(status["tdps"]), fill=txt,      font=self.font_num)
+            self.cv.create_text(cols["tdps_r"] - 4, yc, anchor="e", text=fmt_num(status["cdps"]), fill=txt,      font=self.font_num)
             self.cv.create_text(cols["tdam_r"] - 4, yc, anchor="e", text=fmt_int(status["tdam"]), fill=txt,      font=self.font_num)
             edit_box = hide_box = drag_box = None
             if hover:
