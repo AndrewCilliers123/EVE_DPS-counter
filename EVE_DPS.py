@@ -13,7 +13,7 @@ import wave
 import tempfile
 from datetime import datetime
 from collections import deque
-from abyssal_tracker import PilotCombatMonitor, GLOBAL_ROOM_TRACKER, RoomTrackerWindow, ENEMY_MISS_RE, YOU_MISS_RE, INCOMING_ATTACKER_RE, UNDOCK_RE
+from abyssal_tracker import PilotCombatMonitor, GLOBAL_ROOM_TRACKER, RoomTrackerWindow, ENEMY_MISS_RE, YOU_MISS_RE, INCOMING_ATTACKER_RE, UNDOCK_RE, CAP_EMPTY_RE
 
 try:
     import win32gui
@@ -842,6 +842,9 @@ class DPSEngine:
                 continue
             if UNDOCK_RE.search(flat):
                 GLOBAL_ROOM_TRACKER.record_undock()
+                continue
+            if CAP_EMPTY_RE.search(flat):
+                self.combat_monitor.record_cap_empty()
                 continue
             if YOU_MISS_RE.search(flat):
                 self.combat_monitor.record_outgoing_miss()
@@ -1804,12 +1807,21 @@ class EVEUnifiedWindow(tk.Toplevel):
         for idx, char in enumerate(chars):
             y1 = HEADER_H + idx * ROW_H; y2 = y1 + ROW_H; yc = (y1+y2)//2
             hover = (char == self.hover_char)
-            row_fill = "#15304a" if hover else C_BG
-            self.cv.create_rectangle(6, y1, self._cur_w-6, y2, outline=C_BORDER, width=0.6, fill=row_fill)
             status      = statuses[char]
             lm          = status.get("live_metrics", {})
+            # Capacitor empty: flash white. Capacitor empty AND tank breaking: alternate red / white.
+            flash = None
+            if lm.get("cap_empty"):
+                phase = int(time.monotonic() / 0.4) % 2
+                if lm.get("tank_overloaded"):
+                    flash = "white" if phase else "red"
+                elif phase:
+                    flash = "white"
+            row_fill = {"white": "#e6edf2", "red": "#b3141c"}.get(flash, "#15304a" if hover else C_BG)
+            row_text = {"white": "#0f1923", "red": "#ffffff"}.get(flash)
+            self.cv.create_rectangle(6, y1, self._cur_w-6, y2, outline=C_BORDER, width=0.6, fill=row_fill)
             alpha_ratio = min(1.0, lm.get("alpha_ratio", 0.0))
-            if alpha_ratio > 0:
+            if alpha_ratio > 0 and not flash:
                 bar_w = int((self._cur_w - 12) * alpha_ratio)
                 self.cv.create_rectangle(6, y1, 6 + bar_w, y2, fill="#1a4a6e", outline="", stipple="gray50")
             is_firing   = lm.get("is_firing", False)
@@ -1821,10 +1833,11 @@ class EVEUnifiedWindow(tk.Toplevel):
             icon_reserve = (42 if is_manual else 22) if hover else 1
             max_name_w  = (cols["name_r"]-cols["name_l"])-icon_reserve
             fitted      = fit_text_binary(display, max_name_w, lambda s: self._measure_text(s, self.font_name))
-            self.cv.create_text(cols["name_l"],     yc, anchor="w", text=fitted,                  fill=C_TEXT,   font=self.font_name)
-            self.cv.create_text(cols["dps_r"]  - 4, yc, anchor="e", text=alpha_label,             fill=cur_fill, font=self.font_num_b)
-            self.cv.create_text(cols["tdps_r"] - 4, yc, anchor="e", text=fmt_num(status["tdps"]), fill=C_TEXT,   font=self.font_num)
-            self.cv.create_text(cols["tdam_r"] - 4, yc, anchor="e", text=fmt_int(status["tdam"]), fill=C_TEXT,   font=self.font_num)
+            txt = row_text or C_TEXT
+            self.cv.create_text(cols["name_l"],     yc, anchor="w", text=fitted,                  fill=txt,      font=self.font_name)
+            self.cv.create_text(cols["dps_r"]  - 4, yc, anchor="e", text=alpha_label,             fill=row_text or cur_fill, font=self.font_num_b)
+            self.cv.create_text(cols["tdps_r"] - 4, yc, anchor="e", text=fmt_num(status["tdps"]), fill=txt,      font=self.font_num)
+            self.cv.create_text(cols["tdam_r"] - 4, yc, anchor="e", text=fmt_int(status["tdam"]), fill=txt,      font=self.font_num)
             edit_box = hide_box = drag_box = None
             if hover:
                 _BW = 14

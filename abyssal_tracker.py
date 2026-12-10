@@ -43,6 +43,11 @@ FRIENDLY_PILOTS = set(SHIP_PROFILES.keys())
 ENEMY_MISS_RE = re.compile(r"\(combat\)\s+(.+?)\s+misses you completely", re.IGNORECASE)
 YOU_MISS_RE = re.compile(r"\(combat\)\s+Your\s+.+?\s+misses\s+(.+?)\s+completely", re.IGNORECASE)
 FULL_TARGET_RE = re.compile(r"<font size=10>to</font>\s*<b>(?:<color=[^>]+>)?([^<]+)</b>", re.IGNORECASE)
+# "(notify) Pithi A-Type Small Shield Booster requires 18,0 units of charge. The capacitor has only 0,1 units."
+# = a module failed to cycle because the capacitor is empty.
+CAP_EMPTY_RE = re.compile(r"requires\s+[\d.,\s]+units of charge\.\s*The capacitor has only", re.IGNORECASE)
+CAP_FLASH_SEC = 4.0  # keep flashing this long after the last capacitor-empty line
+
 # "(None) Undocking from <station> to <system> solar system." marks the start of a new run cycle.
 UNDOCK_RE = re.compile(r"\(None\)\s*Undocking from", re.IGNORECASE)
 INCOMING_ATTACKER_RE = re.compile(r"\(combat\)\s*<color=[^>]+><b>\d+</b>\s*<color=[^>]+><font size=10>from</font>\s*<b>(?:<color=[^>]+>)?([^<]+)</b>", re.IGNORECASE)
@@ -365,6 +370,9 @@ class PilotCombatMonitor:
         self.last_shot_mono = time.monotonic()
         self.missed_last_shot = True
 
+    def record_cap_empty(self):
+        self.last_cap_empty_mono = time.monotonic()
+
     def record_incoming_hit(self, dmg: float):
         self._fast_inc_hits.append((time.monotonic(), dmg))
 
@@ -402,6 +410,7 @@ class PilotCombatMonitor:
             "max_rep_dps": self.profile["max_rep_dps"],
             "tank_ratio": tank_ratio,
             "tank_overloaded": tank_overloaded,
+            "cap_empty": (mono_now - getattr(self, "last_cap_empty_mono", -1e9)) <= CAP_FLASH_SEC,
         }
 
 
