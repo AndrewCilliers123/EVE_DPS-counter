@@ -1,0 +1,10 @@
+# Python caches (recreated automatically when the program runs)
+__pycache__/
+*.pyc
+
+# PyInstaller output (recreated every time the .exe is packaged)
+build/
+dist/
+
+# Claude Code personal settings for this machine
+.claude/settings.local.json
