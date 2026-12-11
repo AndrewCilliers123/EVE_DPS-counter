@@ -14,7 +14,7 @@ import tempfile
 from datetime import datetime
 from collections import deque
 import companion_apps
-from abyssal_tracker import PilotCombatMonitor, GLOBAL_ROOM_TRACKER, RoomTrackerWindow, ENEMY_MISS_RE, YOU_MISS_RE, INCOMING_ATTACKER_RE, UNDOCK_RE, CAP_EMPTY_RE
+from abyssal_tracker import DEFAULT_PROFILE, PanelWindow, PilotCombatMonitor, GLOBAL_ROOM_TRACKER, RoomTrackerWindow, ENEMY_MISS_RE, YOU_MISS_RE, INCOMING_ATTACKER_RE, UNDOCK_RE, CAP_EMPTY_RE, SHIP_PROFILES
 
 try:
     import win32gui
@@ -854,6 +854,7 @@ class DPSEngine:
         for entry in _ENTRY_RE.split(chunk):
             if not entry.strip(): continue
             flat = entry.replace("\n", " ").replace("\r", " ")
+            SHIP_PROFILES.observe(flat)  # fleetmates' ships, e.g. "Name[CORP](Hawk)"
             m = OUTGOING_RE.search(flat)
             if m:
                 ts = parse_ts(m.group(1))
@@ -1159,6 +1160,118 @@ class AlarmSettingsPopup(tk.Toplevel):
 
 
 # ── Sort Menu Popup ───────────────────────────────────────────────────────────
+class ShipSettingsPopup(PanelWindow):
+    """Click a character row: set the fit values for the ship that character is flying.
+    Values are remembered per character per ship and come back when they fly that ship again."""
+
+    FIELDS = [("max_alpha",   "Max alpha (biggest volley)", "dmg"),
+              ("cycle_time",  "Weapon cycle time",          "sec"),
+              ("max_rep_dps", "Tank repair per second",     "HP/s")]
+
+    def __init__(self, master, app, char, x, y):
+        super().__init__(master, "Ship settings", (400, 300), (360, 260))
+        self.app, self.char = app, char
+        body = self.body
+        pad = dict(padx=10, pady=5)
+        lbl = dict(bg=C_BG, fg=C_MUTED, font=("Consolas", 9))
+        ent = dict(bg=C_EDIT_BG, fg=C_EDIT_FG, insertbackground="#fff", relief="flat",
+                   font=("Consolas", 10))
+
+        tk.Label(body, text=app.display_name(char), bg=C_BG, fg=C_HEADER,
+                 font=("Consolas", 11, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", **pad)
+
+        tk.Label(body, text="Ship", **lbl).grid(row=1, column=0, sticky="e", **pad)
+        self.var_ship = tk.StringVar(value=SHIP_PROFILES.ship(char))
+        ship_box = tk.Frame(body, bg=C_BG)
+        ship_box.grid(row=1, column=1, columnspan=2, sticky="w", **pad)
+        e_ship = tk.Entry(ship_box, textvariable=self.var_ship, width=18, **ent)
+        e_ship.pack(side="left")
+        e_ship.bind("<Return>",   lambda _e: self._load_values())
+        e_ship.bind("<FocusOut>", lambda _e: self._load_values())
+        ships = SHIP_PROFILES.known_ships()
+        if ships:
+            mb = tk.Menubutton(ship_box, text="\u25be", bg=C_PANEL, fg=C_HEADER, relief="flat",
+                               activebackground=C_BORDER, font=("Consolas", 10), padx=6)
+            menu = tk.Menu(mb, tearoff=0, bg=C_BG, fg=C_HEADER, activebackground=C_BORDER,
+                           activeforeground="#fff", font=("Consolas", 9))
+            for name in ships:
+                menu.add_command(label=name, command=lambda n=name: (self.var_ship.set(n), self._load_values()))
+            mb.config(menu=menu)
+            mb.pack(side="left", padx=(4, 0))
+        self.var_hint = tk.StringVar()
+        tk.Label(body, textvariable=self.var_hint, bg=C_BG, fg=C_MUTED, font=("Consolas", 8),
+                 justify="left", wraplength=300).grid(row=2, column=0, columnspan=3, sticky="w", padx=10)
+
+        self.vars = {}
+        for i, (key, text, unit) in enumerate(self.FIELDS):
+            tk.Label(body, text=text, **lbl).grid(row=3 + i, column=0, sticky="e", **pad)
+            self.vars[key] = tk.StringVar()
+            tk.Entry(body, textvariable=self.vars[key], width=10, **ent).grid(row=3 + i, column=1, sticky="w", **pad)
+            tk.Label(body, text=unit, **lbl).grid(row=3 + i, column=2, sticky="w")
+        self.var_vorton = tk.BooleanVar()
+        tk.Checkbutton(body, text="Vorton projectors (show arcs that hit)", variable=self.var_vorton,
+                       bg=C_BG, fg=C_TEXT, selectcolor=C_PANEL, activebackground=C_BG,
+                       activeforeground=C_HEADER, font=("Consolas", 9)).grid(
+            row=6, column=0, columnspan=3, sticky="w", **pad)
+
+        self.var_error = tk.StringVar()
+        tk.Label(body, textvariable=self.var_error, bg=C_BG, fg=C_HIDE,
+                 font=("Consolas", 8)).grid(row=7, column=0, columnspan=3, sticky="w", padx=10)
+        btns = tk.Frame(body, bg=C_BG)
+        btns.grid(row=8, column=0, columnspan=3, pady=(2, 10))
+        for text, cmd, fg in (("Save", self._save, C_HEADER), ("Close", self.destroy, C_MUTED)):
+            tk.Button(btns, text=text, command=cmd, bg=C_PANEL, fg=fg, activebackground=C_BORDER,
+                      relief="flat", font=("Consolas", 9), padx=12).pack(side="left", padx=6)
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self._loaded_ship = None
+        self._load_values()
+
+        # Size to fit the content and open next to the click (not at a remembered spot)
+        self.update_idletasks()
+        w = max(self._min_w, body.winfo_reqwidth() + 24)
+        h = max(self._min_h, self.bar.winfo_reqheight() + body.winfo_reqheight() + 22)
+        x = min(max(0, x), self.winfo_screenwidth() - w)
+        y = min(max(0, y), self.winfo_screenheight() - h - 40)
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.focus_force()
+
+    def _load_values(self):
+        ship = self.var_ship.get().strip()
+        if ship == self._loaded_ship:
+            return
+        self._loaded_ship = ship
+        p = SHIP_PROFILES.profile(self.char, ship)
+        for key, _t, _u in self.FIELDS:
+            self.vars[key].set(f"{p[key]:g}")
+        self.var_vorton.set(bool(p["is_vorton"]))
+        detected = SHIP_PROFILES.ship(self.char)
+        if not ship:
+            hint = ("Ship not seen in the logs yet. It's picked up when a fleetmate's log shows "
+                    "this character; flying solo, type the ship name.")
+        elif SHIP_PROFILES.has_own_values(self.char, ship):
+            hint = "Saved values for this ship."
+        elif p == DEFAULT_PROFILE:
+            hint = "New ship: default values shown. Enter your fit's numbers (e.g. from Pyfa)."
+        else:
+            hint = "New ship for this character: values copied from another character's " + ship + "."
+        if ship and ship == detected:
+            hint = "Flying now. " + hint
+        self.var_hint.set(hint)
+
+    def _save(self):
+        ship = self.var_ship.get().strip()
+        values = {"is_vorton": self.var_vorton.get()}
+        for key, text, _u in self.FIELDS:
+            try:
+                v = float(self.vars[key].get().replace(",", "."))
+                if v <= 0: raise ValueError
+            except ValueError:
+                self.var_error.set(f"{text}: enter a number above 0"); return
+            values[key] = v
+        SHIP_PROFILES.set_values(self.char, ship, values)
+        self.destroy()
+
+
 class SortMenuPopup(tk.Toplevel):
     def __init__(self, master, app, x, y):
         super().__init__(master)
@@ -2066,6 +2179,14 @@ class EVEUnifiedWindow(tk.Toplevel):
         if info["hide_box"]:
             x1,y1,x2,y2 = info["hide_box"]
             if x1<=e.x<=x2 and y1<=e.y<=y2: self.app.hide_character(char); return
+        self._open_ship_settings(char, e)
+
+    def _open_ship_settings(self, char, e):
+        win = getattr(self, "_ship_win", None)
+        if win and win.winfo_exists():
+            if win.char == char: win.lift(); win.focus_force(); return
+            win.destroy()
+        self._ship_win = ShipSettingsPopup(self, self.app, char, e.x_root + 12, e.y_root + 12)
 
     def _on_mouse_drag(self, e):
         if not self._drag_char: return

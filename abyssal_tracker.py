@@ -7,37 +7,123 @@ import re
 from datetime import datetime, timedelta
 
 # ==============================================================================
-# 1. YOUR SHIP PROFILES (Edit these numbers to match your Pyfa fits!)
+# 1. SHIP PROFILES (set per character and ship by clicking a character row)
 # ==============================================================================
-SHIP_PROFILES = {
-    "Retribution Cake": {
-        "max_alpha": 1125.0,     # Max possible single-volley damage from Pyfa
-        "cycle_time": 4.7,       # Weapon cycle time in seconds
-        "max_rep_dps": 69.9,    # Max HP/s your tank can repair
-        "is_vorton": False,
-    },
-    "Redemption Cake": {
-        "max_alpha": 1243.0,
-        "cycle_time": 4.4,
-        "max_rep_dps": 69.9,
-        "is_vorton": False,
-    },
-    "Panda Cake": {
-        "max_alpha": 4590.0,     # Max 10-target Vorton volley
-        "cycle_time": 4.2,       # Vorton Projector cycle time in seconds
-        "max_rep_dps": 63.6,
-        "is_vorton": True,
-    },
-}
-
 DEFAULT_PROFILE = {
-    "max_alpha": 1000.0,
-    "cycle_time": 4.0,
-    "max_rep_dps": 150.0,
-    "is_vorton": False,
+    "max_alpha": 1000.0,     # Biggest single volley the fit can do (from Pyfa)
+    "cycle_time": 4.0,       # Weapon cycle time in seconds
+    "max_rep_dps": 150.0,    # HP per second the tank can repair
+    "is_vorton": False,      # Vorton projectors: show arcs that hit
 }
 
-FRIENDLY_PILOTS = set(SHIP_PROFILES.keys())
+# A player as other pilots' logs show them: ">Name[CORP](Ship)" or ">Name[CORP][ALLY](Ship)"
+SHIP_TAG_RE = re.compile(r">([^<>\[\]]+?)\[[^\]<]*\](?:\[[^\]<]*\])?\(([^)<]+)\)")
+
+
+def _clean_profile(values, base=None):
+    out = dict(base or DEFAULT_PROFILE)
+    for key in ("max_alpha", "cycle_time", "max_rep_dps"):
+        try:
+            v = float((values or {}).get(key, out[key]))
+            if v > 0:
+                out[key] = v
+        except (TypeError, ValueError):
+            pass
+    if "is_vorton" in (values or {}):
+        out["is_vorton"] = bool(values["is_vorton"])
+    return out
+
+
+class ShipProfileStore:
+    """Remembers fit values per character per ship, and which ship each character flies.
+
+    File: ships -> {character: {"ship": current ship, "ships": {ship: values}}}
+    The ship is picked up from fleetmates' combat logs (Name[CORP](Ship)) or set by hand.
+    """
+
+    def __init__(self, path=None):
+        self.path = path or SHIP_PROFILES_FILE
+        self._lock = threading.RLock()
+        data = _read_json(self.path, {})
+        chars = data.get("characters", {}) if isinstance(data, dict) else {}
+        self._chars = {str(c): {"ship": str(v.get("ship") or ""),
+                                "ships": {str(k): _clean_profile(x) for k, x in (v.get("ships") or {}).items()
+                                          if isinstance(x, dict)}}
+                       for c, v in chars.items() if isinstance(v, dict)}
+        self._known = set(self._chars)   # characters that are ours (friendly)
+
+    def _save(self):
+        _write_json(self.path, {"characters": self._chars})
+
+    def register(self, char):
+        with self._lock:
+            self._known.add(char)
+
+    def is_friendly(self, text):
+        """True for our own characters and any player (Name[CORP](Ship)); NPCs never have that tag."""
+        with self._lock:
+            if any(c in text for c in self._known):
+                return True
+        return bool(SHIP_TAG_RE.search(">" + text if not text.startswith(">") else text))
+
+    def ship(self, char):
+        with self._lock:
+            return self._chars.get(char, {}).get("ship", "")
+
+    def profile(self, char, ship=None):
+        """Values for this character's ship; a ship never set up for this character borrows
+        another character's values for the same ship, else the defaults."""
+        with self._lock:
+            entry = self._chars.get(char, {})
+            ship = entry.get("ship", "") if ship is None else ship
+            if ship in entry.get("ships", {}):
+                return dict(entry["ships"][ship])
+            for other in self._chars.values():
+                if ship and ship in other.get("ships", {}):
+                    return dict(other["ships"][ship])
+            return dict(DEFAULT_PROFILE)
+
+    def has_own_values(self, char, ship):
+        with self._lock:
+            return ship in self._chars.get(char, {}).get("ships", {})
+
+    def known_ships(self):
+        with self._lock:
+            return sorted({s for v in self._chars.values() for s in v["ships"]} |
+                          {v["ship"] for v in self._chars.values() if v["ship"]})
+
+    def set_ship(self, char, ship):
+        ship = (ship or "").strip()
+        with self._lock:
+            entry = self._chars.setdefault(char, {"ship": "", "ships": {}})
+            if not ship or entry["ship"] == ship:
+                return False
+            entry["ship"] = ship
+            self._save()
+            return True
+
+    def set_values(self, char, ship, values):
+        ship = (ship or "").strip()
+        with self._lock:
+            entry = self._chars.setdefault(char, {"ship": "", "ships": {}})
+            if ship:
+                entry["ship"] = ship
+            entry["ships"][ship] = _clean_profile(values, self.profile(char, ship))
+            self._save()
+
+    def observe(self, line):
+        """Pick up our characters' ships from a log line; returns {char: ship} that changed."""
+        changed = {}
+        if "](" not in line:
+            return changed
+        for m in SHIP_TAG_RE.finditer(line):
+            name, ship = m.group(1).strip(), m.group(2).strip()
+            with self._lock:
+                ours = name in self._known
+            if ours and self.set_ship(name, ship):
+                changed[name] = ship
+        return changed
+
 
 # Regex helpers for log parsing
 ENEMY_MISS_RE = re.compile(r"\(combat\)\s+(.+?)\s+misses you completely", re.IGNORECASE)
@@ -55,6 +141,7 @@ INCOMING_ATTACKER_RE = re.compile(r"\(combat\)\s*<color=[^>]+><b>\d+</b>\s*<colo
 DATA_DIR = os.path.join(os.path.expanduser("~"), ".eve_multi_tools")
 RUNS_FILE = os.path.join(DATA_DIR, "abyssal_runs.json")
 LIVE_FILE = os.path.join(DATA_DIR, "abyssal_live_run.json")
+SHIP_PROFILES_FILE = os.path.join(DATA_DIR, "ship_profiles.json")
 
 WEATHERS = ["Dark", "Electrical", "Exotic", "Firestorm", "Gamma"]
 TIERS = ["0", "1", "2", "3", "4", "5", "6"]
@@ -308,12 +395,15 @@ def run_summary_line(run) -> str:
     return f"{clock}   {tag:<20} {t['dmg']:>12,.0f} dmg   {fmt_duration(t['combat_sec']):>7}   {t['dps']:>7,.0f} dps"
 
 
+SHIP_PROFILES = ShipProfileStore()
+
+
 class PilotCombatMonitor:
     """Tracks live weapon application (Alpha bar), cycle timeouts, and active tank overload."""
 
     def __init__(self, char_name: str):
         self.char_name = char_name
-        self.profile = SHIP_PROFILES.get(char_name, DEFAULT_PROFILE)
+        SHIP_PROFILES.register(char_name)
 
         # Current volley grouping (groups multi-arc Vorton hits sharing the same EVE timestamp)
         self._current_volley_ts = None
@@ -333,12 +423,17 @@ class PilotCombatMonitor:
         # Fast rolling incoming damage window (4 seconds) for instant tank overload alerts
         self._fast_inc_hits = []
 
+    @property
+    def profile(self):
+        """Values for the ship this character is flying right now (changes when they swap ships)."""
+        return SHIP_PROFILES.profile(self.char_name)
+
     def record_outgoing_hit(self, eve_ts, dmg: float, raw_line: str):
         mono_now = time.monotonic()
         m = FULL_TARGET_RE.search(raw_line)
         full_target = m.group(1).strip() if m else ""
 
-        is_friendly = any(pilot in full_target for pilot in FRIENDLY_PILOTS)
+        is_friendly = SHIP_PROFILES.is_friendly(full_target)
         is_weather = "weather" in full_target.lower() or dmg == 0
 
         if self._current_volley_ts != eve_ts:
@@ -378,7 +473,8 @@ class PilotCombatMonitor:
 
     def get_live_metrics(self) -> dict:
         mono_now = time.monotonic()
-        cycle_timeout = self.profile["cycle_time"] + 1.5
+        profile = self.profile
+        cycle_timeout = profile["cycle_time"] + 1.5
 
         if self.missed_last_shot or (mono_now - self.last_shot_mono) > cycle_timeout:
             active_alpha_dmg = 0.0
@@ -386,7 +482,7 @@ class PilotCombatMonitor:
             is_firing = False
         else:
             active_alpha_dmg = self.last_volley_dmg
-            max_alpha = max(1.0, self.profile["max_alpha"])
+            max_alpha = max(1.0, profile["max_alpha"])
             alpha_ratio = active_alpha_dmg / max_alpha
             is_firing = True
 
@@ -395,19 +491,19 @@ class PilotCombatMonitor:
         self._fast_inc_hits = [(t, d) for t, d in self._fast_inc_hits if t >= cutoff]
 
         live_inc_dps = (sum(d for _, d in self._fast_inc_hits) / window_sec) if self._fast_inc_hits else 0.0
-        max_rep = max(1.0, self.profile["max_rep_dps"])
+        max_rep = max(1.0, profile["max_rep_dps"])
         tank_ratio = live_inc_dps / max_rep
         tank_overloaded = live_inc_dps > max_rep
 
         return {
             "is_firing": is_firing,
             "active_alpha_dmg": active_alpha_dmg,
-            "max_alpha": self.profile["max_alpha"],
+            "max_alpha": profile["max_alpha"],
             "alpha_ratio": alpha_ratio,
             "friendly_fire_volley": self.last_volley_ff,
-            "vorton_arcs": f"{self.last_volley_useful_arcs}/{self.last_volley_arcs}" if self.profile["is_vorton"] else "",
+            "vorton_arcs": f"{self.last_volley_useful_arcs}/{self.last_volley_arcs}" if profile["is_vorton"] else "",
             "live_inc_dps": live_inc_dps,
-            "max_rep_dps": self.profile["max_rep_dps"],
+            "max_rep_dps": profile["max_rep_dps"],
             "tank_ratio": tank_ratio,
             "tank_overloaded": tank_overloaded,
             "cap_empty": (mono_now - getattr(self, "last_cap_empty_mono", -1e9)) <= CAP_FLASH_SEC,
@@ -545,7 +641,7 @@ class AbyssalRoomTracker:
             self._ensure_active_room()
             r = self.active_room
 
-            if any(pilot in full_target for pilot in FRIENDLY_PILOTS):
+            if SHIP_PROFILES.is_friendly(full_target):
                 r["friendly_fire_dmg"] += dmg
                 return
 
@@ -564,7 +660,7 @@ class AbyssalRoomTracker:
     def record_enemy_presence(self, char_name: str, eve_ts, enemy_name: str):
         """Counts enemies firing on a pilot within the same game tick (even if they miss)."""
         enemy_name = enemy_name.strip()
-        if not enemy_name or any(pilot in enemy_name for pilot in FRIENDLY_PILOTS):
+        if not enemy_name or SHIP_PROFILES.is_friendly(enemy_name):
             return
 
         with self._lock:
